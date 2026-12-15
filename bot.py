@@ -7,9 +7,14 @@ from scipy.stats import skew
 import matplotlib
 matplotlib.use("Agg")  # Headless mode for GitHub Actions servers
 import matplotlib.pyplot as plt
+import requests
 import lightkurve as lk
 import gspread
+from astropy.coordinates import SkyCoord
+import astropy.units as u
 from astroquery.mast import Observations
+from astroquery.simbad import Simbad
+from astroquery.vizier import Vizier
 
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
@@ -36,15 +41,20 @@ def fetch_lightcurve(target_name):
             search = lk.search_lightcurve(target_name, mission="Kepler", author="Kepler", exptime=1800)
 
     if len(search) == 0:
-        return None, "No SPOC/Kepler Data"
+        return None, None, None, "No SPOC/Kepler Data"
 
     subset = search[-4:] if (is_kic and len(search) > 4) else search[:4]
     lc_coll = subset.download_all(quality_bitmask="hard")
     if lc_coll is None or len(lc_coll) == 0:
-        return None, "Download Failed"
+        return None, None, None, "Download Failed"
+
+    # Grab coordinates before stitching
+    first_lc = lc_coll[0]
+    ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
+    dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
 
     lc = lc_coll.stitch().remove_nans()
-    return lc, "OK"
+    return lc, ra, dec, "OK"
 
 
 def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4):
@@ -64,8 +74,85 @@ def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4):
     return lc[keep]
 
 
+def lookup_star_catalogs(target_name, ra=None, dec=None):
+    """Query NASA TOI, TESS EB Catalog, AAVSO VSX, and SIMBAD for known info."""
+    notes = []
+    upper = target_name.upper().strip()
+    tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
+
+    # 1. NASA Exoplanet Archive (TESS Objects of Interest / Confirmed Planets)
+    if tic_num and tic_num.isdigit():
+        try:
+            url = (
+                "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+                f"?query=select+toi,tfopwg_disp,pl_orbper+from+toi+where+tid={tic_num}&format=json"
+            )
+            r = requests.get(url, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                if data:
+                    d = data[0]
+                    disp = d.get("tfopwg_disp", "?")
+                    per = d.get("pl_orbper")
+                    per_str = f", P={float(per):.2f}d" if per else ""
+                    notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
+        except Exception:
+            pass
+
+    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, VizieR J/ApJS/258/16)
+    if tic_num and tic_num.isdigit():
+        try:
+            v = Vizier(columns=["TIC", "Per"], row_limit=1)
+            v.TIMEOUT = 10
+            res = v.query_constraints(catalog="J/ApJS/258/16", TIC=tic_num)
+            if res and len(res) > 0 and len(res[0]) > 0:
+                per = res[0]["Per"][0]
+                per_str = f" (P={float(per):.2f}d)" if np.isfinite(per) else ""
+                notes.append(f"TESS EB{per_str}")
+        except Exception:
+            pass
+
+    # 3. AAVSO VSX (VizieR B/vsx/vsx, strict 15-arcsec coordinate match)
+    if ra is not None and dec is not None:
+        try:
+            coord = SkyCoord(float(ra), float(dec), unit="deg")
+            v = Vizier(columns=["Name", "Type", "Period"], row_limit=1)
+            v.TIMEOUT = 10
+            res = v.query_region(coord, radius=15 * u.arcsec, catalog="B/vsx/vsx")
+            if res and len(res) > 0 and len(res[0]) > 0:
+                row = res[0][0]
+                v_name = str(row["Name"])
+                v_type = str(row["Type"])
+                v_per = row["Period"]
+                per_str = f", P={float(v_per):.2f}d" if np.isfinite(v_per) else ""
+                notes.append(f"VSX: {v_name} [{v_type}{per_str}]")
+        except Exception:
+            pass
+
+    # 4. SIMBAD Object Type (handles both old uppercase and new lowercase columns)
+    try:
+        simbad = Simbad()
+        simbad.TIMEOUT = 10
+        simbad.add_votable_fields("otype")
+        res = simbad.query_object(target_name)
+        if res is not None and len(res) > 0:
+            cols_lower = {c.lower(): c for c in res.colnames}
+            otype_col = cols_lower.get("otype")
+            if otype_col:
+                val = res[otype_col][0]
+                if isinstance(val, bytes):
+                    val = val.decode("utf-8", errors="ignore")
+                val = str(val).strip()
+                if val and val not in ("--", "nan", "*"):
+                    notes.append(f"SIMBAD:{val}")
+    except Exception:
+        pass
+
+    return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
+
+
 def analyze_star(target_name):
-    lc, status = fetch_lightcurve(target_name)
+    lc, ra, dec, status = fetch_lightcurve(target_name)
     if lc is None:
         return {"verdict": status, "is_anomaly": False}
 
@@ -165,7 +252,10 @@ def analyze_star(target_name):
         is_anomaly = True
 
     plot_path = ""
+    catalog_info = ""
     if is_anomaly:
+        catalog_info = lookup_star_catalogs(target_name, ra=ra, dec=dec)
+
         safe_name = target_name.replace(" ", "_")
         plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
         ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
@@ -185,6 +275,7 @@ def analyze_star(target_name):
         "active_transits": active_transits,
         "rem_sigma": round(rem_sigma, 2),
         "plot_path": plot_path,
+        "catalog_info": catalog_info,
     }
 
 
@@ -274,7 +365,7 @@ def run_cycle():
             )
 
             if res["is_anomaly"]:
-                print(f"  [!] APERIODIC ANOMALY FOUND: {target}")
+                print(f"  [!] APERIODIC ANOMALY FOUND: {target} ({res['catalog_info']})")
                 anom_ws.append_row(
                     values=[
                         target,
@@ -285,6 +376,7 @@ def run_cycle():
                         res["active_transits"],
                         res["rem_sigma"],
                         res["plot_path"],
+                        res["catalog_info"],
                     ],
                     value_input_option="USER_ENTERED",
                 )
