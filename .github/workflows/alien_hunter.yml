@@ -1,0 +1,36 @@
+name: Alien Hunter Bot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python (with pip cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write Google credentials securely
+        env:
+          GCP_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+        run: printenv GCP_JSON > service_account.json
+
+      - name: Run 5-star scan cycle
+        run: python bot.py
+
+      - name: Save any anomaly plots as downloadable artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anomaly-plots-${{ github.run_number }}
+          path: anomaly_plots/*.png
+          if-no-files-found: ignore
