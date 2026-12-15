@@ -38,8 +38,6 @@ def fetch_lightcurve(target_name):
     if len(search) == 0:
         return None, "No SPOC/Kepler Data"
 
-    # Grab last 4 quarters for Kepler (catches late-mission events like Tabby's Q16),
-    # or first 4 sectors for TESS
     subset = search[-4:] if (is_kic and len(search) > 4) else search[:4]
     lc_coll = subset.download_all(quality_bitmask="hard")
     if lc_coll is None or len(lc_coll) == 0:
@@ -47,6 +45,23 @@ def fetch_lightcurve(target_name):
 
     lc = lc_coll.stitch().remove_nans()
     return lc, "OK"
+
+
+def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4):
+    """Trim data near sector boundaries and Earth-downlink gaps to avoid stray-light glare."""
+    order = np.argsort(lc.time.value)
+    lc = lc[order]
+    t = lc.time.value
+
+    keep = (t >= t[0] + trim_days) & (t <= t[-1] - trim_days)
+    gap_indices = np.where(np.diff(t) > gap_threshold_days)[0]
+    for idx in gap_indices:
+        t_before = t[idx]
+        t_after = t[idx + 1]
+        keep &= ~((t >= t_before - trim_days) & (t <= t_before))
+        keep &= ~((t >= t_after) & (t <= t_after + trim_days))
+
+    return lc[keep]
 
 
 def analyze_star(target_name):
@@ -57,11 +72,19 @@ def analyze_star(target_name):
     if len(lc) < 500:
         return {"verdict": "Too Short", "is_anomaly": False}
 
+    if np.nanmedian(lc.flux.value) <= 0:
+        return {"verdict": "Too Faint / Bad Flux", "is_anomaly": False}
+
     # Remove upward flares while keeping downward dimming dips intact
     lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
 
-    # Auto-calculate a ~5-day smoothing window based on actual cadence so multi-day dips survive
-    t_vals = np.sort(lc_clean.time.value)
+    # Filter #2: Strip 0.4 days around downlink gaps & sector edges (Earth/Moon glare)
+    lc_clean = trim_gap_edges(lc_clean, gap_threshold_days=0.2, trim_days=0.4)
+    if len(lc_clean) < 500:
+        return {"verdict": "Too Short After Trim", "is_anomaly": False}
+
+    # Auto-calculate a ~5-day smoothing window so multi-day dips survive
+    t_vals = lc_clean.time.value
     dt_days = float(np.nanmedian(np.diff(t_vals)))
     target_win = int(5.0 / max(dt_days, 1e-4))
     max_win = len(lc_clean) - 1 if len(lc_clean) % 2 == 0 else len(lc_clean) - 2
@@ -73,10 +96,24 @@ def analyze_star(target_name):
     flat_lc = lc_clean.flatten(window_length=win)
     flux = flat_lc.flux.value
 
-    flux_skew = float(skew(flux))
     median = np.median(flux)
     mad = np.median(np.abs(flux - median)) + 1e-9
-    min_sigma = float((median - np.min(flux)) / (1.4826 * mad))
+    sigma_noise = float(1.4826 * mad)
+
+    # Filter #1: Reject super-faint / noisy stars (>3% typical scatter per measurement)
+    if sigma_noise > 0.03:
+        return {
+            "verdict": "Too Noisy / Faint",
+            "is_anomaly": False,
+            "min_sigma": 0.0,
+            "skew": 0.0,
+            "period": 0.0,
+            "active_transits": 0,
+            "rem_sigma": 0.0,
+        }
+
+    flux_skew = float(skew(flux))
+    min_sigma = float((median - np.min(flux)) / sigma_noise)
 
     if min_sigma < 6.0 or flux_skew > -1.0:
         return {
@@ -90,7 +127,6 @@ def analyze_star(target_name):
         }
 
     # Test whether the dips repeat on a regular orbital period (BLS)
-    # Keep max duration (0.4d) strictly shorter than min period (0.6d)
     baseline = float(np.nanmax(flat_lc.time.value) - np.nanmin(flat_lc.time.value))
     max_p = min(25.0, max(1.5, baseline * 0.8))
     periods = np.linspace(0.6, max_p, 2500)
