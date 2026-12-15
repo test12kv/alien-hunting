@@ -20,22 +20,56 @@ AUTO_REFILL_COUNT = 10
 os.makedirs(PLOT_DIR, exist_ok=True)
 
 
-def analyze_star(target_name):
-    search = lk.search_lightcurve(target_name, mission="TESS", author="SPOC")
+def fetch_lightcurve(target_name):
+    """Fetch up to 4 uniform segments from Kepler (for KIC stars) or TESS SPOC."""
+    is_kic = target_name.upper().startswith("KIC")
+
+    if is_kic:
+        search = lk.search_lightcurve(target_name, mission="Kepler", author="Kepler", exptime=1800)
+        if len(search) == 0:
+            search = lk.search_lightcurve(target_name, mission="TESS", author="SPOC", exptime=120)
+    else:
+        search = lk.search_lightcurve(target_name, mission="TESS", author="SPOC", exptime=120)
+        if len(search) == 0:
+            search = lk.search_lightcurve(target_name, mission="TESS", author="SPOC")
+        if len(search) == 0:
+            search = lk.search_lightcurve(target_name, mission="Kepler", author="Kepler", exptime=1800)
+
     if len(search) == 0:
-        return {"verdict": "No SPOC Data", "is_anomaly": False}
+        return None, "No SPOC/Kepler Data"
 
-    lc = search[0].download(quality_bitmask="hard")
+    # Grab last 4 quarters for Kepler (catches late-mission events like Tabby's Q16),
+    # or first 4 sectors for TESS
+    subset = search[-4:] if (is_kic and len(search) > 4) else search[:4]
+    lc_coll = subset.download_all(quality_bitmask="hard")
+    if lc_coll is None or len(lc_coll) == 0:
+        return None, "Download Failed"
+
+    lc = lc_coll.stitch().remove_nans()
+    return lc, "OK"
+
+
+def analyze_star(target_name):
+    lc, status = fetch_lightcurve(target_name)
     if lc is None:
-        return {"verdict": "Download Failed", "is_anomaly": False}
+        return {"verdict": status, "is_anomaly": False}
 
-    lc = lc.remove_nans().normalize()
     if len(lc) < 500:
         return {"verdict": "Too Short", "is_anomaly": False}
 
     # Remove upward flares while keeping downward dimming dips intact
     lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
-    flat_lc = lc_clean.flatten(window_length=401)
+
+    # Auto-calculate a ~5-day smoothing window based on actual cadence so multi-day dips survive
+    dt_days = float(np.nanmedian(np.diff(lc_clean.time.value)))
+    target_win = int(5.0 / max(dt_days, 1e-4))
+    max_win = len(lc_clean) - 1 if len(lc_clean) % 2 == 0 else len(lc_clean) - 2
+    win = min(target_win, max_win, 5001)
+    if win % 2 == 0:
+        win -= 1
+    win = max(win, 51)
+
+    flat_lc = lc_clean.flatten(window_length=win)
     flux = flat_lc.flux.value
 
     flux_skew = float(skew(flux))
@@ -55,8 +89,8 @@ def analyze_star(target_name):
         }
 
     # Test whether the dips repeat on a regular orbital period (BLS)
-    periods = np.linspace(0.5, 13.5, 2000)
-    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2])
+    periods = np.linspace(0.5, 25.0, 2500)
+    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2, 0.5])
 
     best_period = float(bls.period_at_max_power.value)
     best_dur = float(bls.duration_at_max_power.value)
