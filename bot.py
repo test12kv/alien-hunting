@@ -1,0 +1,232 @@
+import os
+import time
+import random
+from datetime import datetime, timezone
+import numpy as np
+from scipy.stats import skew
+import matplotlib
+matplotlib.use("Agg")  # Headless mode for GitHub Actions servers
+import matplotlib.pyplot as plt
+import lightkurve as lk
+import gspread
+from astroquery.mast import Observations
+
+SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
+CREDS_FILE = "service_account.json"
+PLOT_DIR = "anomaly_plots"
+MAX_STARS_PER_CYCLE = 5
+AUTO_REFILL_COUNT = 10
+
+os.makedirs(PLOT_DIR, exist_ok=True)
+
+
+def analyze_star(target_name):
+    search = lk.search_lightcurve(target_name, mission="TESS", author="SPOC")
+    if len(search) == 0:
+        return {"verdict": "No SPOC Data", "is_anomaly": False}
+
+    lc = search[0].download(quality_bitmask="hard")
+    if lc is None:
+        return {"verdict": "Download Failed", "is_anomaly": False}
+
+    lc = lc.remove_nans().normalize()
+    if len(lc) < 500:
+        return {"verdict": "Too Short", "is_anomaly": False}
+
+    # Remove upward flares while keeping downward dimming dips intact
+    lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
+    flat_lc = lc_clean.flatten(window_length=401)
+    flux = flat_lc.flux.value
+
+    flux_skew = float(skew(flux))
+    median = np.median(flux)
+    mad = np.median(np.abs(flux - median)) + 1e-9
+    min_sigma = float((median - np.min(flux)) / (1.4826 * mad))
+
+    if min_sigma < 6.0 or flux_skew > -1.0:
+        return {
+            "verdict": "Normal",
+            "is_anomaly": False,
+            "min_sigma": round(min_sigma, 2),
+            "skew": round(flux_skew, 2),
+            "period": 0.0,
+            "active_transits": 0,
+            "rem_sigma": round(min_sigma, 2),
+        }
+
+    # Test whether the dips repeat on a regular orbital period (BLS)
+    periods = np.linspace(0.5, 13.5, 2000)
+    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2])
+
+    best_period = float(bls.period_at_max_power.value)
+    best_dur = float(bls.duration_at_max_power.value)
+    best_t0 = float(bls.transit_time_at_max_power.value)
+
+    stats = bls.compute_stats(
+        bls.period_at_max_power,
+        bls.duration_at_max_power,
+        bls.transit_time_at_max_power,
+    )
+    ll = np.nan_to_num(stats["per_transit_log_likelihood"])
+    max_ll = np.max(ll) if len(ll) > 0 else 0.0
+    active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
+
+    # Mask out the best repeating period and check what remains
+    mask = flat_lc.create_transit_mask(
+        period=best_period, transit_time=best_t0, duration=best_dur * 1.5
+    )
+    rem_flux = flux[~mask]
+    if len(rem_flux) > 100:
+        rem_med = np.median(rem_flux)
+        rem_mad = np.median(np.abs(rem_flux - rem_med)) + 1e-9
+        rem_sigma = float((rem_med - np.min(rem_flux)) / (1.4826 * rem_mad))
+    else:
+        rem_sigma = 0.0
+
+    if active_transits >= 2 and rem_sigma < 5.0:
+        verdict = "Periodic (Planet/Binary)"
+        is_anomaly = False
+    else:
+        verdict = "APERIODIC ANOMALY"
+        is_anomaly = True
+
+    plot_path = ""
+    if is_anomaly:
+        safe_name = target_name.replace(" ", "_")
+        plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
+        ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
+        ax.set_title(
+            f"{target_name} | {verdict}\n"
+            f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
+        )
+        plt.savefig(plot_path, dpi=150, bbox_inches="tight")
+        plt.close()
+
+    return {
+        "verdict": verdict,
+        "is_anomaly": is_anomaly,
+        "min_sigma": round(min_sigma, 2),
+        "skew": round(flux_skew, 2),
+        "period": round(best_period, 3),
+        "active_transits": active_transits,
+        "rem_sigma": round(rem_sigma, 2),
+        "plot_path": plot_path,
+    }
+
+
+def auto_refill_queue(queue_ws, existing_targets, count=10):
+    sector = random.randint(1, 70)
+    print(f"Queue empty! Fetching fresh TESS stars from Sector {sector}...")
+    obs = Observations.query_criteria(
+        obs_collection="TESS",
+        provenance_name="SPOC",
+        sequence_number=sector,
+        dataproduct_type="timeseries",
+    )
+    if obs is None or len(obs) == 0:
+        print("  No observations returned for that sector.")
+        return 0
+
+    candidates = []
+    for t in obs["target_name"]:
+        t_str = str(t).strip()
+        if t_str.isdigit():
+            tic_name = f"TIC {t_str}"
+            if tic_name not in existing_targets:
+                candidates.append(tic_name)
+
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        print("  No new candidates found in that sector.")
+        return 0
+
+    chosen = random.sample(candidates, min(count, len(candidates)))
+    queue_ws.append_rows(
+        [[t, "Pending"] for t in chosen],
+        value_input_option="USER_ENTERED",
+    )
+    print(f"  Added {len(chosen)} new stars to Queue.")
+    return len(chosen)
+
+
+def run_cycle():
+    gc = gspread.service_account(filename=CREDS_FILE)
+    sh = gc.open(SHEET_NAME)
+    queue_ws = sh.worksheet("Queue")
+    anom_ws = sh.worksheet("Anomalies")
+
+    rows = queue_ws.get_all_values()
+    existing_targets = {r[0].strip() for r in rows[1:] if len(r) > 0 and r[0].strip()}
+
+    pending_rows = []
+    for row_idx in range(2, len(rows) + 1):
+        row = rows[row_idx - 1]
+        target = row[0].strip() if len(row) > 0 else ""
+        status = row[1].strip().lower() if len(row) > 1 else ""
+        if target and status == "pending":
+            pending_rows.append((row_idx, target))
+
+    if not pending_rows:
+        added = auto_refill_queue(queue_ws, existing_targets, count=AUTO_REFILL_COUNT)
+        if added == 0:
+            return
+        rows = queue_ws.get_all_values()
+        pending_rows = [
+            (i, rows[i - 1][0].strip())
+            for i in range(2, len(rows) + 1)
+            if len(rows[i - 1]) > 1 and rows[i - 1][1].strip().lower() == "pending"
+        ]
+
+    batch = pending_rows[:MAX_STARS_PER_CYCLE]
+    for row_idx, target in batch:
+        print(f"Scanning {target}...")
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+        try:
+            res = analyze_star(target)
+            queue_ws.update(
+                range_name=f"B{row_idx}:I{row_idx}",
+                values=[[
+                    "Done",
+                    res["verdict"],
+                    res.get("min_sigma", ""),
+                    res.get("skew", ""),
+                    res.get("period", ""),
+                    res.get("active_transits", ""),
+                    res.get("rem_sigma", ""),
+                    now_str,
+                ]],
+                value_input_option="USER_ENTERED",
+            )
+
+            if res["is_anomaly"]:
+                print(f"  [!] APERIODIC ANOMALY FOUND: {target}")
+                anom_ws.append_row(
+                    values=[
+                        target,
+                        now_str,
+                        res["min_sigma"],
+                        res["skew"],
+                        res["period"],
+                        res["active_transits"],
+                        res["rem_sigma"],
+                        res["plot_path"],
+                    ],
+                    value_input_option="USER_ENTERED",
+                )
+            else:
+                print(f"  -> {res['verdict']}")
+
+        except Exception as e:
+            print(f"  [Error] {target}: {e}")
+            queue_ws.update(
+                range_name=f"B{row_idx}:C{row_idx}",
+                values=[["Error", str(e)[:120]]],
+                value_input_option="USER_ENTERED",
+            )
+
+        time.sleep(1.5)
+
+
+if __name__ == "__main__":
+    run_cycle()
