@@ -61,7 +61,8 @@ def analyze_star(target_name):
     lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
 
     # Auto-calculate a ~5-day smoothing window based on actual cadence so multi-day dips survive
-    dt_days = float(np.nanmedian(np.diff(lc_clean.time.value)))
+    t_vals = np.sort(lc_clean.time.value)
+    dt_days = float(np.nanmedian(np.diff(t_vals)))
     target_win = int(5.0 / max(dt_days, 1e-4))
     max_win = len(lc_clean) - 1 if len(lc_clean) % 2 == 0 else len(lc_clean) - 2
     win = min(target_win, max_win, 5001)
@@ -89,8 +90,11 @@ def analyze_star(target_name):
         }
 
     # Test whether the dips repeat on a regular orbital period (BLS)
-    periods = np.linspace(0.5, 25.0, 2500)
-    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2, 0.5])
+    # Keep max duration (0.4d) strictly shorter than min period (0.6d)
+    baseline = float(np.nanmax(flat_lc.time.value) - np.nanmin(flat_lc.time.value))
+    max_p = min(25.0, max(1.5, baseline * 0.8))
+    periods = np.linspace(0.6, max_p, 2500)
+    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2, 0.4])
 
     best_period = float(bls.period_at_max_power.value)
     best_dur = float(bls.duration_at_max_power.value)
