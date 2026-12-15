@@ -1,0 +1,6 @@
+gspread
+lightkurve
+numpy
+scipy
+matplotlib
+astroquery
