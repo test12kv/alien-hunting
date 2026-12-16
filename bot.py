@@ -75,12 +75,19 @@ def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4):
 
 
 def lookup_star_catalogs(target_name, ra=None, dec=None):
-    """Query NASA TOI, TESS EB Catalog, AAVSO VSX, and SIMBAD for known info."""
+    """Query NASA TOI, TESS EB, VSX (by coords + distance), and SIMBAD."""
     notes = []
     upper = target_name.upper().strip()
     tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
 
-    # 1. NASA Exoplanet Archive (TESS Objects of Interest / Confirmed Planets)
+    coord = None
+    if ra is not None and dec is not None:
+        try:
+            coord = SkyCoord(float(ra), float(dec), unit="deg")
+        except Exception:
+            coord = None
+
+    # 1. NASA Exoplanet Archive (TOIs / Confirmed Planets by exact TIC ID)
     if tic_num and tic_num.isdigit():
         try:
             url = (
@@ -88,18 +95,16 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 f"?query=select+toi,tfopwg_disp,pl_orbper+from+toi+where+tid={tic_num}&format=json"
             )
             r = requests.get(url, timeout=10)
-            if r.status_code == 200:
-                data = r.json()
-                if data:
-                    d = data[0]
-                    disp = d.get("tfopwg_disp", "?")
-                    per = d.get("pl_orbper")
-                    per_str = f", P={float(per):.2f}d" if per else ""
-                    notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
+            if r.status_code == 200 and r.json():
+                d = r.json()[0]
+                disp = d.get("tfopwg_disp", "?")
+                per = d.get("pl_orbper")
+                per_str = f", P={float(per):.2f}d" if per else ""
+                notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
         except Exception:
             pass
 
-    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, VizieR J/ApJS/258/16)
+    # 2. TESS Eclipsing Binary Catalog (by exact TIC ID)
     if tic_num and tic_num.isdigit():
         try:
             v = Vizier(columns=["TIC", "Per"], row_limit=1)
@@ -107,44 +112,46 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             res = v.query_constraints(catalog="J/ApJS/258/16", TIC=tic_num)
             if res and len(res) > 0 and len(res[0]) > 0:
                 per = res[0]["Per"][0]
-                per_str = f" (P={float(per):.2f}d)" if np.isfinite(per) else ""
+                per_str = f" (P={float(per):.2f}d)" if np.isfinite(float(per)) else ""
                 notes.append(f"TESS EB{per_str}")
         except Exception:
             pass
 
-    # 3. AAVSO VSX (VizieR B/vsx/vsx, strict 15-arcsec coordinate match)
-    if ra is not None and dec is not None:
+    # 3. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance!)
+    if coord is not None:
         try:
-            coord = SkyCoord(float(ra), float(dec), unit="deg")
-            v = Vizier(columns=["Name", "Type", "Period"], row_limit=1)
+            v = Vizier(columns=["Name", "Type", "Period", "RAJ2000", "DEJ2000"], row_limit=1)
             v.TIMEOUT = 10
-            res = v.query_region(coord, radius=15 * u.arcsec, catalog="B/vsx/vsx")
+            res = v.query_region(coord, radius=10 * u.arcsec, catalog="B/vsx/vsx")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                v_name = str(row["Name"])
-                v_type = str(row["Type"])
-                v_per = row["Period"]
-                per_str = f", P={float(v_per):.2f}d" if np.isfinite(v_per) else ""
-                notes.append(f"VSX: {v_name} [{v_type}{per_str}]")
+                v_name = str(row["Name"]).strip()
+                v_type = str(row["Type"]).strip()
+                match_coord = SkyCoord(float(row["RAJ2000"]), float(row["DEJ2000"]), unit="deg")
+                sep_arcsec = coord.separation(match_coord).arcsec
+                try:
+                    p_val = float(row["Period"])
+                    per_str = f", P={p_val:.2f}d" if np.isfinite(p_val) else ""
+                except Exception:
+                    per_str = ""
+                notes.append(f"VSX: {v_name} [{v_type}{per_str}, {sep_arcsec:.1f}\"]")
         except Exception:
             pass
 
-    # 4. SIMBAD Object Type (handles both old uppercase and new lowercase columns)
+    # 4. SIMBAD (search by coordinates if available so missing TIC aliases still match!)
     try:
         simbad = Simbad()
         simbad.TIMEOUT = 10
         simbad.add_votable_fields("otype")
-        res = simbad.query_object(target_name)
+        res = simbad.query_region(coord, radius=10 * u.arcsec) if coord is not None else simbad.query_object(target_name)
         if res is not None and len(res) > 0:
             cols_lower = {c.lower(): c for c in res.colnames}
             otype_col = cols_lower.get("otype")
-            if otype_col:
-                val = res[otype_col][0]
-                if isinstance(val, bytes):
-                    val = val.decode("utf-8", errors="ignore")
-                val = str(val).strip()
-                if val and val not in ("--", "nan", "*"):
-                    notes.append(f"SIMBAD:{val}")
+            id_col = cols_lower.get("main_id")
+            otype_val = str(res[otype_col][0]).strip() if otype_col else ""
+            main_id = str(res[id_col][0]).strip() if id_col else ""
+            if otype_val and otype_val not in ("--", "nan", "*"):
+                notes.append(f"SIMBAD: {main_id} [{otype_val}]")
     except Exception:
         pass
 
