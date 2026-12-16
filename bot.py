@@ -83,7 +83,7 @@ def _clean_str(val):
 
 
 def lookup_star_catalogs(target_name, ra=None, dec=None):
-    """Query NASA TOI, TESS EB, VSX (by coords + distance), and SIMBAD."""
+    """Query NASA TOI, TESS EB, ASAS-SN, Gaia DR3 Variables, VSX, and SIMBAD."""
     notes = []
     upper = target_name.upper().strip()
     tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
@@ -112,20 +112,67 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception:
             pass
 
-    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, by exact TIC ID)
-    if tic_num and tic_num.isdigit():
+    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022) — coordinate search!
+    if coord is not None:
         try:
-            v = Vizier(columns=["TIC", "Per"], row_limit=1)
+            v = Vizier(columns=["*"], row_limit=1)
             v.TIMEOUT = 10
-            res = v.query_constraints(catalog="J/ApJS/258/16", TIC=tic_num)
+            res = v.query_region(coord, radius=10 * u.arcsec, catalog="J/ApJS/258/16/tess-ebs")
             if res and len(res) > 0 and len(res[0]) > 0:
-                per = float(res[0]["Per"][0])
-                per_str = f" (P={per:.2f}d)" if np.isfinite(per) else ""
+                row = res[0][0]
+                per_val = row["Per"] if "Per" in row.colnames else None
+                try:
+                    p_num = float(per_val)
+                    per_str = f" (P={p_num:.2f}d)" if np.isfinite(p_num) else ""
+                except Exception:
+                    per_str = ""
                 notes.append(f"TESS EB{per_str}")
         except Exception:
             pass
 
-    # 3. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance)
+    # 3. ASAS-SN Variable Stars Catalog (VizieR II/366/catalog)
+    if coord is not None:
+        try:
+            v = Vizier(columns=["ID", "Type", "Per"], row_limit=1)
+            v.TIMEOUT = 10
+            res = v.query_region(coord, radius=10 * u.arcsec, catalog="II/366/catalog")
+            if res and len(res) > 0 and len(res[0]) > 0:
+                row = res[0][0]
+                a_id = _clean_str(row["ID"])
+                a_type = _clean_str(row["Type"])
+                try:
+                    p_num = float(row["Per"])
+                    per_str = f", P={p_num:.2f}d" if np.isfinite(p_num) else ""
+                except Exception:
+                    per_str = ""
+                notes.append(f"ASAS-SN: {a_id} [{a_type}{per_str}]")
+        except Exception:
+            pass
+
+    # 4. Gaia DR3 Eclipsing Binaries / Variables (VizieR I/358/veb & I/358/vclassre)
+    if coord is not None:
+        try:
+            v = Vizier(columns=["*"], row_limit=1)
+            v.TIMEOUT = 10
+            res = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/veb")
+            if res and len(res) > 0 and len(res[0]) > 0:
+                row = res[0][0]
+                freq = row["Freq"] if "Freq" in row.colnames else None
+                try:
+                    p_num = 1.0 / float(freq) if float(freq) > 0 else np.nan
+                    per_str = f" (P={p_num:.2f}d)" if np.isfinite(p_num) else ""
+                except Exception:
+                    per_str = ""
+                notes.append(f"Gaia DR3 EB{per_str}")
+            else:
+                res2 = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/vclassre")
+                if res2 and len(res2) > 0 and len(res2[0]) > 0:
+                    bclass = _clean_str(res2[0][0]["BestClass"])
+                    notes.append(f"Gaia DR3 Var [{bclass}]")
+        except Exception:
+            pass
+
+    # 5. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance)
     if coord is not None:
         try:
             v = Vizier(columns=["Name", "Type", "Period", "RAJ2000", "DEJ2000"], row_limit=1)
@@ -146,7 +193,7 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception:
             pass
 
-    # 4. SIMBAD (search by coordinates when available so missing TIC aliases still match)
+    # 6. SIMBAD (coordinate match so missing TIC aliases still resolve)
     try:
         simbad = Simbad()
         simbad.TIMEOUT = 10
