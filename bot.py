@@ -57,21 +57,29 @@ def fetch_lightcurve(target_name):
     return lc, ra, dec, "OK"
 
 
-def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4):
-    """Trim data near sector boundaries and Earth-downlink gaps to avoid stray-light glare."""
+def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4, min_segment_days=2.0):
+    """Drop short isolated glitch islands (<2d) and trim 0.4d glare zones off every edge."""
     order = np.argsort(lc.time.value)
     lc = lc[order]
     t = lc.time.value
 
-    keep = (t >= t[0] + trim_days) & (t <= t[-1] - trim_days)
     gap_indices = np.where(np.diff(t) > gap_threshold_days)[0]
-    for idx in gap_indices:
-        t_before = t[idx]
-        t_after = t[idx + 1]
-        keep &= ~((t >= t_before - trim_days) & (t <= t_before))
-        keep &= ~((t >= t_after) & (t <= t_after + trim_days))
+    bounds = np.concatenate(([0], gap_indices + 1, [len(t)]))
+    keep = np.zeros(len(t), dtype=bool)
+
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        seg_t = t[start:end]
+        if (seg_t[-1] - seg_t[0]) < min_segment_days:
+            continue
+        keep[start:end] = (seg_t >= seg_t[0] + trim_days) & (seg_t <= seg_t[-1] - trim_days)
 
     return lc[keep]
+
+
+def _clean_str(val):
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="ignore")
+    return str(val).strip()
 
 
 def lookup_star_catalogs(target_name, ra=None, dec=None):
@@ -104,20 +112,20 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception:
             pass
 
-    # 2. TESS Eclipsing Binary Catalog (by exact TIC ID)
+    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, by exact TIC ID)
     if tic_num and tic_num.isdigit():
         try:
             v = Vizier(columns=["TIC", "Per"], row_limit=1)
             v.TIMEOUT = 10
             res = v.query_constraints(catalog="J/ApJS/258/16", TIC=tic_num)
             if res and len(res) > 0 and len(res[0]) > 0:
-                per = res[0]["Per"][0]
-                per_str = f" (P={float(per):.2f}d)" if np.isfinite(float(per)) else ""
+                per = float(res[0]["Per"][0])
+                per_str = f" (P={per:.2f}d)" if np.isfinite(per) else ""
                 notes.append(f"TESS EB{per_str}")
         except Exception:
             pass
 
-    # 3. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance!)
+    # 3. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance)
     if coord is not None:
         try:
             v = Vizier(columns=["Name", "Type", "Period", "RAJ2000", "DEJ2000"], row_limit=1)
@@ -125,8 +133,8 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             res = v.query_region(coord, radius=10 * u.arcsec, catalog="B/vsx/vsx")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                v_name = str(row["Name"]).strip()
-                v_type = str(row["Type"]).strip()
+                v_name = _clean_str(row["Name"])
+                v_type = _clean_str(row["Type"])
                 match_coord = SkyCoord(float(row["RAJ2000"]), float(row["DEJ2000"]), unit="deg")
                 sep_arcsec = coord.separation(match_coord).arcsec
                 try:
@@ -138,7 +146,7 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception:
             pass
 
-    # 4. SIMBAD (search by coordinates if available so missing TIC aliases still match!)
+    # 4. SIMBAD (search by coordinates when available so missing TIC aliases still match)
     try:
         simbad = Simbad()
         simbad.TIMEOUT = 10
@@ -148,8 +156,8 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             cols_lower = {c.lower(): c for c in res.colnames}
             otype_col = cols_lower.get("otype")
             id_col = cols_lower.get("main_id")
-            otype_val = str(res[otype_col][0]).strip() if otype_col else ""
-            main_id = str(res[id_col][0]).strip() if id_col else ""
+            otype_val = _clean_str(res[otype_col][0]) if otype_col else ""
+            main_id = _clean_str(res[id_col][0]) if id_col else ""
             if otype_val and otype_val not in ("--", "nan", "*"):
                 notes.append(f"SIMBAD: {main_id} [{otype_val}]")
     except Exception:
@@ -172,8 +180,8 @@ def analyze_star(target_name):
     # Remove upward flares while keeping downward dimming dips intact
     lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
 
-    # Filter #2: Strip 0.4 days around downlink gaps & sector edges (Earth/Moon glare)
-    lc_clean = trim_gap_edges(lc_clean, gap_threshold_days=0.2, trim_days=0.4)
+    # Drop <2d isolated glitch islands and strip 0.4d glare edges
+    lc_clean = trim_gap_edges(lc_clean, gap_threshold_days=0.2, trim_days=0.4, min_segment_days=2.0)
     if len(lc_clean) < 500:
         return {"verdict": "Too Short After Trim", "is_anomaly": False}
 
@@ -194,7 +202,7 @@ def analyze_star(target_name):
     mad = np.median(np.abs(flux - median)) + 1e-9
     sigma_noise = float(1.4826 * mad)
 
-    # Filter #1: Reject super-faint / noisy stars (>3% typical scatter per measurement)
+    # Reject super-faint / noisy stars (>3% typical scatter per measurement)
     if sigma_noise > 0.03:
         return {
             "verdict": "Too Noisy / Faint",
