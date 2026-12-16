@@ -19,7 +19,7 @@ from astroquery.vizier import Vizier
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
-MAX_STARS_PER_CYCLE = 5
+MAX_STARS_PER_CYCLE = 10
 AUTO_REFILL_COUNT = 10
 
 os.makedirs(PLOT_DIR, exist_ok=True)
