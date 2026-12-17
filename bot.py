@@ -109,45 +109,52 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 per = d.get("pl_orbper")
                 per_str = f", P={float(per):.2f}d" if per else ""
                 notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"    [Lookup TOI err] {e}")
 
-    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022) — coordinate search!
+    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, VizieR J/ApJS/258/16)
     if coord is not None:
         try:
             v = Vizier(columns=["*"], row_limit=1)
             v.TIMEOUT = 10
-            res = v.query_region(coord, radius=10 * u.arcsec, catalog="J/ApJS/258/16/tess-ebs")
+            res = v.query_region(coord, radius=10 * u.arcsec, catalog="J/ApJS/258/16")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                per_val = row["Per"] if "Per" in row.colnames else None
-                try:
-                    p_num = float(per_val)
-                    per_str = f" (P={p_num:.2f}d)" if np.isfinite(p_num) else ""
-                except Exception:
-                    per_str = ""
+                per_col = next((c for c in ("Per", "Period", "P0") if c in row.colnames), None)
+                per_str = ""
+                if per_col:
+                    try:
+                        p_num = float(row[per_col])
+                        if np.isfinite(p_num):
+                            per_str = f" (P={p_num:.2f}d)"
+                    except Exception:
+                        pass
                 notes.append(f"TESS EB{per_str}")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"    [Lookup TESS EB err] {e}")
 
     # 3. ASAS-SN Variable Stars Catalog (VizieR II/366/catalog)
     if coord is not None:
         try:
-            v = Vizier(columns=["ID", "Type", "Per"], row_limit=1)
+            v = Vizier(columns=["*"], row_limit=1)
             v.TIMEOUT = 10
             res = v.query_region(coord, radius=10 * u.arcsec, catalog="II/366/catalog")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                a_id = _clean_str(row["ID"])
-                a_type = _clean_str(row["Type"])
-                try:
-                    p_num = float(row["Per"])
-                    per_str = f", P={p_num:.2f}d" if np.isfinite(p_num) else ""
-                except Exception:
-                    per_str = ""
+                id_col = next((c for c in ("ASASSN-V", "Name", "ID") if c in row.colnames), None)
+                a_id = _clean_str(row[id_col]) if id_col else "ASAS-SN"
+                a_type = _clean_str(row["Type"]) if "Type" in row.colnames else "?"
+                per_str = ""
+                if "Per" in row.colnames:
+                    try:
+                        p_num = float(row["Per"])
+                        if np.isfinite(p_num):
+                            per_str = f", P={p_num:.2f}d"
+                    except Exception:
+                        pass
                 notes.append(f"ASAS-SN: {a_id} [{a_type}{per_str}]")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"    [Lookup ASAS-SN err] {e}")
 
     # 4. Gaia DR3 Eclipsing Binaries / Variables (VizieR I/358/veb & I/358/vclassre)
     if coord is not None:
@@ -157,41 +164,53 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             res = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/veb")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                freq = row["Freq"] if "Freq" in row.colnames else None
-                try:
-                    p_num = 1.0 / float(freq) if float(freq) > 0 else np.nan
-                    per_str = f" (P={p_num:.2f}d)" if np.isfinite(p_num) else ""
-                except Exception:
-                    per_str = ""
+                per_str = ""
+                if "Freq" in row.colnames:
+                    try:
+                        f_num = float(row["Freq"])
+                        if np.isfinite(f_num) and f_num > 0:
+                            per_str = f" (P={1.0 / f_num:.2f}d)"
+                    except Exception:
+                        pass
                 notes.append(f"Gaia DR3 EB{per_str}")
             else:
                 res2 = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/vclassre")
                 if res2 and len(res2) > 0 and len(res2[0]) > 0:
-                    bclass = _clean_str(res2[0][0]["BestClass"])
+                    row2 = res2[0][0]
+                    cls_col = next((c for c in ("Class", "BestClass") if c in row2.colnames), None)
+                    bclass = _clean_str(row2[cls_col]) if cls_col else "Var"
                     notes.append(f"Gaia DR3 Var [{bclass}]")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"    [Lookup Gaia err] {e}")
 
     # 5. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance)
     if coord is not None:
         try:
-            v = Vizier(columns=["Name", "Type", "Period", "RAJ2000", "DEJ2000"], row_limit=1)
+            v = Vizier(columns=["*"], row_limit=1)
             v.TIMEOUT = 10
             res = v.query_region(coord, radius=10 * u.arcsec, catalog="B/vsx/vsx")
             if res and len(res) > 0 and len(res[0]) > 0:
                 row = res[0][0]
-                v_name = _clean_str(row["Name"])
-                v_type = _clean_str(row["Type"])
-                match_coord = SkyCoord(float(row["RAJ2000"]), float(row["DEJ2000"]), unit="deg")
-                sep_arcsec = coord.separation(match_coord).arcsec
-                try:
-                    p_val = float(row["Period"])
-                    per_str = f", P={p_val:.2f}d" if np.isfinite(p_val) else ""
-                except Exception:
-                    per_str = ""
-                notes.append(f"VSX: {v_name} [{v_type}{per_str}, {sep_arcsec:.1f}\"]")
-        except Exception:
-            pass
+                v_name = _clean_str(row["Name"]) if "Name" in row.colnames else "VSX"
+                v_type = _clean_str(row["Type"]) if "Type" in row.colnames else "?"
+                sep_str = ""
+                if "RAJ2000" in row.colnames and "DEJ2000" in row.colnames:
+                    try:
+                        match_coord = SkyCoord(float(row["RAJ2000"]), float(row["DEJ2000"]), unit="deg")
+                        sep_str = f", {coord.separation(match_coord).arcsec:.1f}\""
+                    except Exception:
+                        pass
+                per_str = ""
+                if "Period" in row.colnames:
+                    try:
+                        p_val = float(row["Period"])
+                        if np.isfinite(p_val):
+                            per_str = f", P={p_val:.2f}d"
+                    except Exception:
+                        pass
+                notes.append(f"VSX: {v_name} [{v_type}{per_str}{sep_str}]")
+        except Exception as e:
+            print(f"    [Lookup VSX err] {e}")
 
     # 6. SIMBAD (coordinate match so missing TIC aliases still resolve)
     try:
@@ -207,11 +226,10 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             main_id = _clean_str(res[id_col][0]) if id_col else ""
             if otype_val and otype_val not in ("--", "nan", "*"):
                 notes.append(f"SIMBAD: {main_id} [{otype_val}]")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"    [Lookup SIMBAD err] {e}")
 
     return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
-
 
 def analyze_star(target_name):
     lc, ra, dec, status = fetch_lightcurve(target_name)
