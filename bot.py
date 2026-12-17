@@ -19,7 +19,7 @@ from astroquery.vizier import Vizier
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
-MAX_STARS_PER_CYCLE = 10
+MAX_STARS_PER_CYCLE = 5
 AUTO_REFILL_COUNT = 10
 
 os.makedirs(PLOT_DIR, exist_ok=True)
@@ -41,20 +41,19 @@ def fetch_lightcurve(target_name):
             search = lk.search_lightcurve(target_name, mission="Kepler", author="Kepler", exptime=1800)
 
     if len(search) == 0:
-        return None, None, None, "No SPOC/Kepler Data"
+        return None, None, None, None, "No SPOC/Kepler Data"
 
     subset = search[-4:] if (is_kic and len(search) > 4) else search[:4]
     lc_coll = subset.download_all(quality_bitmask="hard")
     if lc_coll is None or len(lc_coll) == 0:
-        return None, None, None, "Download Failed"
+        return None, None, None, None, "Download Failed"
 
-    # Grab coordinates before stitching
     first_lc = lc_coll[0]
     ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
     dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
 
     lc = lc_coll.stitch().remove_nans()
-    return lc, ra, dec, "OK"
+    return lc, lc_coll, ra, dec, "OK"
 
 
 def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4, min_segment_days=2.0):
@@ -74,6 +73,60 @@ def trim_gap_edges(lc, gap_threshold_days=0.2, trim_days=0.4, min_segment_days=2
         keep[start:end] = (seg_t >= seg_t[0] + trim_days) & (seg_t <= seg_t[-1] - trim_days)
 
     return lc[keep]
+
+
+def check_sky_glare(lc_coll, lc_clean, t_dip):
+    """Non-destructive check for sap_bkg spikes or gap-edge ramps around the deepest dip."""
+    warnings = []
+
+    # 1. Check proximity to any trimmed gap edge (catches long 1-3d recovery ramps)
+    try:
+        tc = lc_clean.time.value
+        gaps = np.where(np.diff(tc) > 0.2)[0]
+        edges = [tc[0], tc[-1]]
+        for g in gaps:
+            edges.extend([tc[g], tc[g + 1]])
+        min_edge_dist = float(np.min(np.abs(np.array(edges) - t_dip)))
+        if min_edge_dist < 0.5:
+            warnings.append("WARN: Near Gap Edge")
+    except Exception:
+        pass
+
+    # 2. Check TESS sap_bkg (Empty Sky Glare) right at the dip timestamp
+    try:
+        for seg in lc_coll:
+            st = seg.time.value
+            if len(st) == 0 or not (np.nanmin(st) - 0.2 <= t_dip <= np.nanmax(st) + 0.2):
+                continue
+            if "sap_bkg" not in seg.colnames:
+                break
+
+            bkg = seg["sap_bkg"].value
+            flx = seg.flux.value
+            good = np.isfinite(st) & np.isfinite(bkg) & np.isfinite(flx)
+            st, bkg, flx = st[good], bkg[good], flx[good]
+
+            dip_win = np.abs(st - t_dip) <= 0.15
+            ref_win = (np.abs(st - t_dip) >= 0.4) & (np.abs(st - t_dip) <= 1.5)
+            if dip_win.sum() >= 5 and ref_win.sum() >= 20:
+                bkg_ref = float(np.median(bkg[ref_win]))
+                bkg_mad = float(np.median(np.abs(bkg[ref_win] - bkg_ref))) + 1e-9
+                bkg_peak = float(np.max(bkg[dip_win]))
+                bkg_sigma = (bkg_peak - bkg_ref) / (1.4826 * bkg_mad)
+                bkg_pct = ((bkg_peak - bkg_ref) / max(abs(bkg_ref), 1e-9)) * 100.0
+
+                corr = 0.0
+                corr_win = np.abs(st - t_dip) <= 0.3
+                if corr_win.sum() >= 10 and np.std(flx[corr_win]) > 0 and np.std(bkg[corr_win]) > 0:
+                    corr = float(np.corrcoef(flx[corr_win], bkg[corr_win])[0, 1])
+
+                if bkg_sigma >= 8.0 and (bkg_pct >= 3.0 or corr <= -0.5):
+                    warnings.append(f"WARN: Sky Glare +{bkg_pct:.0f}% ({bkg_sigma:.0f}σ)")
+            break
+    except Exception:
+        pass
+
+    return " | ".join(warnings) if warnings else "Clean Sky"
 
 
 def _clean_str(val):
@@ -231,8 +284,9 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
 
     return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
 
+
 def analyze_star(target_name):
-    lc, ra, dec, status = fetch_lightcurve(target_name)
+    lc, lc_coll, ra, dec, status = fetch_lightcurve(target_name)
     if lc is None:
         return {"verdict": status, "is_anomaly": False}
 
@@ -334,7 +388,10 @@ def analyze_star(target_name):
     plot_path = ""
     catalog_info = ""
     if is_anomaly:
-        catalog_info = lookup_star_catalogs(target_name, ra=ra, dec=dec)
+        t_dip = float(flat_lc.time.value[np.argmin(flux)])
+        glare_note = check_sky_glare(lc_coll, lc_clean, t_dip)
+        cat_note = lookup_star_catalogs(target_name, ra=ra, dec=dec)
+        catalog_info = f"{cat_note} | [{glare_note}]"
 
         safe_name = target_name.replace(" ", "_")
         plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
@@ -473,6 +530,9 @@ def run_cycle():
 
         time.sleep(1.5)
 
+
+if __name__ == "__main__":
+    run_cycle()
 
 if __name__ == "__main__":
     run_cycle()
