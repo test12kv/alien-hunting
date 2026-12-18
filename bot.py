@@ -13,14 +13,15 @@ import gspread
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 from astroquery.mast import Observations
-from astroquery.simbad import Simbad
-from astroquery.vizier import Vizier
 
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
 MAX_STARS_PER_CYCLE = 5
 AUTO_REFILL_COUNT = 10
+
+VIZIER_TAP = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
 
 os.makedirs(PLOT_DIR, exist_ok=True)
 
@@ -48,9 +49,15 @@ def fetch_lightcurve(target_name):
     if lc_coll is None or len(lc_coll) == 0:
         return None, None, None, None, "Download Failed"
 
-    first_lc = lc_coll[0]
-    ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
-    dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
+    # Extract coordinates reliably from SearchResult table first, then FITS metadata
+    ra, dec = None, None
+    try:
+        ra = float(subset.table["s_ra"][0])
+        dec = float(subset.table["s_dec"][0])
+    except Exception:
+        first_lc = lc_coll[0]
+        ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
+        dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
 
     lc = lc_coll.stitch().remove_nans()
     return lc, lc_coll, ra, dec, "OK"
@@ -79,7 +86,6 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
     """Non-destructive check for sap_bkg spikes or gap-edge ramps around the deepest dip."""
     warnings = []
 
-    # 1. Check proximity to any trimmed gap edge (catches long 1-3d recovery ramps)
     try:
         tc = lc_clean.time.value
         gaps = np.where(np.diff(tc) > 0.2)[0]
@@ -92,7 +98,6 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
     except Exception:
         pass
 
-    # 2. Check TESS sap_bkg (Empty Sky Glare) right at the dip timestamp
     try:
         for seg in lc_coll:
             st = seg.time.value
@@ -129,14 +134,20 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
     return " | ".join(warnings) if warnings else "Clean Sky"
 
 
-def _clean_str(val):
-    if isinstance(val, bytes):
-        val = val.decode("utf-8", errors="ignore")
-    return str(val).strip()
+def _tap_query(endpoint, adql, timeout=12):
+    r = requests.get(
+        endpoint,
+        params={"request": "doQuery", "lang": "adql", "format": "json", "query": adql},
+        timeout=timeout,
+    )
+    r.raise_for_status()
+    js = r.json()
+    cols = [m["name"] for m in js.get("metadata", [])]
+    return [dict(zip(cols, row)) for row in js.get("data", [])]
 
 
 def lookup_star_catalogs(target_name, ra=None, dec=None):
-    """Query NASA TOI, TESS EB, ASAS-SN, Gaia DR3 Variables, VSX, and SIMBAD."""
+    """Query NASA TOI, TESS EBs (2022 & 2025), ASAS-SN, Gaia DR3, VSX, and SIMBAD via direct TAP."""
     notes = []
     upper = target_name.upper().strip()
     tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
@@ -145,17 +156,20 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
     if ra is not None and dec is not None:
         try:
             coord = SkyCoord(float(ra), float(dec), unit="deg")
+            ra_deg, dec_deg = float(ra), float(dec)
         except Exception:
             coord = None
 
-    # 1. NASA Exoplanet Archive (TOIs / Confirmed Planets by exact TIC ID)
+    print(f"    [Lookup] {target_name} @ ra={ra}, dec={dec}")
+
+    # 1. NASA Exoplanet Archive (TOIs / Confirmed Planets)
     if tic_num and tic_num.isdigit():
         try:
             url = (
                 "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
                 f"?query=select+toi,tfopwg_disp,pl_orbper+from+toi+where+tid={tic_num}&format=json"
             )
-            r = requests.get(url, timeout=10)
+            r = requests.get(url, timeout=12)
             if r.status_code == 200 and r.json():
                 d = r.json()[0]
                 disp = d.get("tfopwg_disp", "?")
@@ -165,122 +179,105 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception as e:
             print(f"    [Lookup TOI err] {e}")
 
-    # 2. TESS Eclipsing Binary Catalog (Prsa et al. 2022, VizieR J/ApJS/258/16)
-    if coord is not None:
+    # 2. TESS EB Catalog (Prsa+ 2022, exact table J/ApJS/258/16/tess-ebs by TIC ID)
+    if tic_num and tic_num.isdigit():
         try:
-            v = Vizier(columns=["*"], row_limit=1)
-            v.TIMEOUT = 10
-            res = v.query_region(coord, radius=10 * u.arcsec, catalog="J/ApJS/258/16")
-            if res and len(res) > 0 and len(res[0]) > 0:
-                row = res[0][0]
-                per_col = next((c for c in ("Per", "Period", "P0") if c in row.colnames), None)
-                per_str = ""
-                if per_col:
-                    try:
-                        p_num = float(row[per_col])
-                        if np.isfinite(p_num):
-                            per_str = f" (P={p_num:.2f}d)"
-                    except Exception:
-                        pass
+            rows = _tap_query(
+                VIZIER_TAP,
+                f'SELECT TOP 1 * FROM "J/ApJS/258/16/tess-ebs" WHERE TIC = {tic_num}',
+            )
+            if rows:
+                row = rows[0]
+                per_val = next((row.get(k) for k in ("Per", "Period", "P0") if row.get(k) is not None), None)
+                per_str = f" (P={float(per_val):.2f}d)" if per_val is not None else ""
                 notes.append(f"TESS EB{per_str}")
         except Exception as e:
-            print(f"    [Lookup TESS EB err] {e}")
+            print(f"    [Lookup TESS-EB err] {e}")
 
-    # 3. ASAS-SN Variable Stars Catalog (VizieR II/366/catalog)
-    if coord is not None:
+    # 3. TESS Ten Thousand EB Catalog (Kostov+ 2025, J/ApJS/279/50/table2 by TIC ID)
+    if tic_num and tic_num.isdigit():
         try:
-            v = Vizier(columns=["*"], row_limit=1)
-            v.TIMEOUT = 10
-            res = v.query_region(coord, radius=10 * u.arcsec, catalog="II/366/catalog")
-            if res and len(res) > 0 and len(res[0]) > 0:
-                row = res[0][0]
-                id_col = next((c for c in ("ASASSN-V", "Name", "ID") if c in row.colnames), None)
-                a_id = _clean_str(row[id_col]) if id_col else "ASAS-SN"
-                a_type = _clean_str(row["Type"]) if "Type" in row.colnames else "?"
-                per_str = ""
-                if "Per" in row.colnames:
-                    try:
-                        p_num = float(row["Per"])
-                        if np.isfinite(p_num):
-                            per_str = f", P={p_num:.2f}d"
-                    except Exception:
-                        pass
+            rows = _tap_query(
+                VIZIER_TAP,
+                f'SELECT TOP 1 TIC FROM "J/ApJS/279/50/table2" WHERE TIC = {tic_num}',
+            )
+            if rows:
+                notes.append("TESS-10k EB")
+        except Exception as e:
+            print(f"    [Lookup TESS-10k err] {e}")
+
+    # Coordinate-based catalogs (radius 10 arcsec = 0.0028 deg, 5 arcsec = 0.0014 deg)
+    if coord is not None:
+        # 4. ASAS-SN Variable Stars (II/366/catalog)
+        try:
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 3 * FROM \"II/366/catalog\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
+            if rows:
+                row = rows[0]
+                a_id = row.get("ASASSN-V") or row.get("Name") or "ASAS-SN"
+                a_type = row.get("Type") or "?"
+                p_val = row.get("Per")
+                per_str = f", P={float(p_val):.2f}d" if p_val is not None else ""
                 notes.append(f"ASAS-SN: {a_id} [{a_type}{per_str}]")
         except Exception as e:
             print(f"    [Lookup ASAS-SN err] {e}")
 
-    # 4. Gaia DR3 Eclipsing Binaries / Variables (VizieR I/358/veb & I/358/vclassre)
-    if coord is not None:
+        # 5. Gaia DR3 Eclipsing Binaries (I/358/veb) & Variables (I/358/vclassre)
         try:
-            v = Vizier(columns=["*"], row_limit=1)
-            v.TIMEOUT = 10
-            res = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/veb")
-            if res and len(res) > 0 and len(res[0]) > 0:
-                row = res[0][0]
-                per_str = ""
-                if "Freq" in row.colnames:
-                    try:
-                        f_num = float(row["Freq"])
-                        if np.isfinite(f_num) and f_num > 0:
-                            per_str = f" (P={1.0 / f_num:.2f}d)"
-                    except Exception:
-                        pass
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 1 Source, Freq FROM \"I/358/veb\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
+            )
+            if rows:
+                f_val = rows[0].get("Freq")
+                per_str = f" (P={1.0 / float(f_val):.2f}d)" if f_val and float(f_val) > 0 else ""
                 notes.append(f"Gaia DR3 EB{per_str}")
             else:
-                res2 = v.query_region(coord, radius=5 * u.arcsec, catalog="I/358/vclassre")
-                if res2 and len(res2) > 0 and len(res2[0]) > 0:
-                    row2 = res2[0][0]
-                    cls_col = next((c for c in ("Class", "BestClass") if c in row2.colnames), None)
-                    bclass = _clean_str(row2[cls_col]) if cls_col else "Var"
-                    notes.append(f"Gaia DR3 Var [{bclass}]")
+                rows2 = _tap_query(
+                    VIZIER_TAP,
+                    f"SELECT TOP 1 Class FROM \"I/358/vclassre\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
+                )
+                if rows2:
+                    notes.append(f"Gaia DR3 Var [{rows2[0].get('Class', '?')}]")
         except Exception as e:
             print(f"    [Lookup Gaia err] {e}")
 
-    # 5. AAVSO VSX (strict 10-arcsec coordinate match + prints exact distance)
-    if coord is not None:
+        # 6. AAVSO VSX (B/vsx/vsx, sorted by exact angular separation)
         try:
-            v = Vizier(columns=["*"], row_limit=1)
-            v.TIMEOUT = 10
-            res = v.query_region(coord, radius=10 * u.arcsec, catalog="B/vsx/vsx")
-            if res and len(res) > 0 and len(res[0]) > 0:
-                row = res[0][0]
-                v_name = _clean_str(row["Name"]) if "Name" in row.colnames else "VSX"
-                v_type = _clean_str(row["Type"]) if "Type" in row.colnames else "?"
-                sep_str = ""
-                if "RAJ2000" in row.colnames and "DEJ2000" in row.colnames:
-                    try:
-                        match_coord = SkyCoord(float(row["RAJ2000"]), float(row["DEJ2000"]), unit="deg")
-                        sep_str = f", {coord.separation(match_coord).arcsec:.1f}\""
-                    except Exception:
-                        pass
-                per_str = ""
-                if "Period" in row.colnames:
-                    try:
-                        p_val = float(row["Period"])
-                        if np.isfinite(p_val):
-                            per_str = f", P={p_val:.2f}d"
-                    except Exception:
-                        pass
-                notes.append(f"VSX: {v_name} [{v_type}{per_str}{sep_str}]")
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 5 Name, Type, Period, RAJ2000, DEJ2000 FROM \"B/vsx/vsx\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
+            if rows:
+                best = min(
+                    rows,
+                    key=lambda rw: coord.separation(SkyCoord(float(rw["RAJ2000"]), float(rw["DEJ2000"]), unit="deg")).arcsec,
+                )
+                sep = coord.separation(SkyCoord(float(best["RAJ2000"]), float(best["DEJ2000"]), unit="deg")).arcsec
+                p_val = best.get("Period")
+                per_str = f", P={float(p_val):.2f}d" if p_val is not None else ""
+                notes.append(f"VSX: {best.get('Name')} [{best.get('Type', '?')}{per_str}, {sep:.1f}\"]")
         except Exception as e:
             print(f"    [Lookup VSX err] {e}")
 
-    # 6. SIMBAD (coordinate match so missing TIC aliases still resolve)
-    try:
-        simbad = Simbad()
-        simbad.TIMEOUT = 10
-        simbad.add_votable_fields("otype")
-        res = simbad.query_region(coord, radius=10 * u.arcsec) if coord is not None else simbad.query_object(target_name)
-        if res is not None and len(res) > 0:
-            cols_lower = {c.lower(): c for c in res.colnames}
-            otype_col = cols_lower.get("otype")
-            id_col = cols_lower.get("main_id")
-            otype_val = _clean_str(res[otype_col][0]) if otype_col else ""
-            main_id = _clean_str(res[id_col][0]) if id_col else ""
-            if otype_val and otype_val not in ("--", "nan", "*"):
-                notes.append(f"SIMBAD: {main_id} [{otype_val}]")
-    except Exception as e:
-        print(f"    [Lookup SIMBAD err] {e}")
+        # 7. SIMBAD (direct TAP cone search, sorted by closest match)
+        try:
+            rows = _tap_query(
+                SIMBAD_TAP,
+                f"SELECT TOP 5 main_id, otype, ra, dec FROM basic WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
+            if rows:
+                best = min(
+                    rows,
+                    key=lambda rw: coord.separation(SkyCoord(float(rw["ra"]), float(rw["dec"]), unit="deg")).arcsec,
+                )
+                otype = str(best.get("otype") or "").strip()
+                if otype and otype not in ("--", "nan", "*"):
+                    notes.append(f"SIMBAD: {best.get('main_id')} [{otype}]")
+        except Exception as e:
+            print(f"    [Lookup SIMBAD err] {e}")
 
     return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
 
@@ -296,15 +293,11 @@ def analyze_star(target_name):
     if np.nanmedian(lc.flux.value) <= 0:
         return {"verdict": "Too Faint / Bad Flux", "is_anomaly": False}
 
-    # Remove upward flares while keeping downward dimming dips intact
     lc_clean = lc.remove_outliers(sigma_upper=4, sigma_lower=np.inf)
-
-    # Drop <2d isolated glitch islands and strip 0.4d glare edges
     lc_clean = trim_gap_edges(lc_clean, gap_threshold_days=0.2, trim_days=0.4, min_segment_days=2.0)
     if len(lc_clean) < 500:
         return {"verdict": "Too Short After Trim", "is_anomaly": False}
 
-    # Auto-calculate a ~5-day smoothing window so multi-day dips survive
     t_vals = lc_clean.time.value
     dt_days = float(np.nanmedian(np.diff(t_vals)))
     target_win = int(5.0 / max(dt_days, 1e-4))
@@ -321,7 +314,6 @@ def analyze_star(target_name):
     mad = np.median(np.abs(flux - median)) + 1e-9
     sigma_noise = float(1.4826 * mad)
 
-    # Reject super-faint / noisy stars (>3% typical scatter per measurement)
     if sigma_noise > 0.03:
         return {
             "verdict": "Too Noisy / Faint",
@@ -347,7 +339,6 @@ def analyze_star(target_name):
             "rem_sigma": round(min_sigma, 2),
         }
 
-    # Test whether the dips repeat on a regular orbital period (BLS)
     baseline = float(np.nanmax(flat_lc.time.value) - np.nanmin(flat_lc.time.value))
     max_p = min(25.0, max(1.5, baseline * 0.8))
     periods = np.linspace(0.6, max_p, 2500)
@@ -366,7 +357,6 @@ def analyze_star(target_name):
     max_ll = np.max(ll) if len(ll) > 0 else 0.0
     active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
 
-    # Mask out the best repeating period and check what remains
     mask = flat_lc.create_transit_mask(
         period=best_period, transit_time=best_t0, duration=best_dur * 1.5
     )
@@ -530,9 +520,6 @@ def run_cycle():
 
         time.sleep(1.5)
 
-
-if __name__ == "__main__":
-    run_cycle()
 
 if __name__ == "__main__":
     run_cycle()
