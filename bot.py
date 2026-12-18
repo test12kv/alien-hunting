@@ -49,7 +49,6 @@ def fetch_lightcurve(target_name):
     if lc_coll is None or len(lc_coll) == 0:
         return None, None, None, None, "Download Failed"
 
-    # Extract coordinates reliably from SearchResult table first, then FITS metadata
     ra, dec = None, None
     try:
         ra = float(subset.table["s_ra"][0])
@@ -206,7 +205,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
         except Exception as e:
             print(f"    [Lookup TESS-10k err] {e}")
 
-    # Coordinate-based catalogs (radius 10 arcsec = 0.0028 deg, 5 arcsec = 0.0014 deg)
     if coord is not None:
         # 4. ASAS-SN Variable Stars (II/366/catalog)
         try:
@@ -358,7 +356,7 @@ def analyze_star(target_name):
     active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
 
     mask = flat_lc.create_transit_mask(
-        period=best_period, transit_time=best_t0, duration=best_dur * 1.5
+        period=best_period, transit_time=best_t0, duration=best_dur * 1.8
     )
     rem_flux = flux[~mask]
     if len(rem_flux) > 100:
@@ -369,25 +367,67 @@ def analyze_star(target_name):
         rem_sigma = 0.0
 
     if active_transits >= 2 and rem_sigma < 5.0:
-        verdict = "Periodic (Planet/Binary)"
+        base_verdict = "Periodic (Planet/Binary)"
         is_anomaly = False
+    elif active_transits >= 2 and len(rem_flux) > 200:
+        is_secondary_eb = False
+        try:
+            rem_lc = flat_lc[~mask]
+            p_lo = max(0.5, best_period * 0.95)
+            p_hi = min(max_p, max(p_lo + 0.1, best_period * 1.05))
+            durs2 = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
+            bls2 = rem_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 200), duration=durs2)
+
+            sec_p = float(bls2.period_at_max_power.value)
+            sec_dur = float(bls2.duration_at_max_power.value)
+            sec_t0 = float(bls2.transit_time_at_max_power.value)
+            stats2 = bls2.compute_stats(
+                bls2.period_at_max_power,
+                bls2.duration_at_max_power,
+                bls2.transit_time_at_max_power,
+            )
+            ll2 = np.nan_to_num(stats2["per_transit_log_likelihood"])
+            max_ll2 = np.max(ll2) if len(ll2) > 0 else 0.0
+            sec_transits = int(np.sum(ll2 > 0.25 * max_ll2)) if max_ll2 > 0 else 0
+
+            mask2 = flat_lc.create_transit_mask(period=sec_p, transit_time=sec_t0, duration=sec_dur * 1.8)
+            rem_flux2 = flux[~(mask | mask2)]
+            if len(rem_flux2) > 100:
+                r2_med = np.median(rem_flux2)
+                r2_mad = np.median(np.abs(rem_flux2 - r2_med)) + 1e-9
+                rem_sigma2 = float((r2_med - np.min(rem_flux2)) / (1.4826 * r2_mad))
+                if sec_transits >= 2 and rem_sigma2 < 5.0:
+                    is_secondary_eb = True
+                    rem_sigma = rem_sigma2
+        except Exception:
+            pass
+
+        if is_secondary_eb:
+            base_verdict = "Periodic Binary (Primary+Secondary)"
+            is_anomaly = False
+        else:
+            base_verdict = "APERIODIC ANOMALY"
+            is_anomaly = True
     else:
-        verdict = "APERIODIC ANOMALY"
+        base_verdict = "APERIODIC ANOMALY"
         is_anomaly = True
+
+    # Run catalog lookup for ALL dipping stars (both Periodic and Aperiodic!)
+    cat_note = lookup_star_catalogs(target_name, ra=ra, dec=dec)
+    verdict = f"{base_verdict} | {cat_note}"
 
     plot_path = ""
     catalog_info = ""
     if is_anomaly:
         t_dip = float(flat_lc.time.value[np.argmin(flux)])
         glare_note = check_sky_glare(lc_coll, lc_clean, t_dip)
-        cat_note = lookup_star_catalogs(target_name, ra=ra, dec=dec)
         catalog_info = f"{cat_note} | [{glare_note}]"
 
         safe_name = target_name.replace(" ", "_")
         plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
         ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
         ax.set_title(
-            f"{target_name} | {verdict}\n"
+            f"{target_name} | {base_verdict}\n"
             f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
         )
         plt.savefig(plot_path, dpi=150, bbox_inches="tight")
@@ -520,6 +560,9 @@ def run_cycle():
 
         time.sleep(1.5)
 
+
+if __name__ == "__main__":
+    run_cycle()
 
 if __name__ == "__main__":
     run_cycle()
