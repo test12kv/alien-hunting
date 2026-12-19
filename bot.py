@@ -219,7 +219,6 @@ def _vizier_cone(catalog, coord, radius_arcsec=15.0, row_limit=3):
             v.VIZIER_SERVER = server
             v.TIMEOUT = 20
             tables = v.query_region(coord, radius=radius_arcsec * u.arcsec, catalog=catalog)
-            # Promote working mirror to front so subsequent calls don't re-hit dead mirrors
             if VIZIER_MIRRORS[0] != server:
                 VIZIER_MIRRORS = [server] + [m for m in VIZIER_MIRRORS if m != server]
             if tables and len(tables) > 0:
@@ -550,20 +549,39 @@ def analyze_star(target_name):
 
     plot_path = ""
     catalog_info = ""
-    if is_anomaly:
+    is_uncataloged_periodic = (not is_anomaly) and (cat_note == "UNCATALOGED / UNKNOWN!")
+
+    if is_anomaly or is_uncataloged_periodic:
         t_dip = float(flat_lc.time.value[np.argmin(flux)])
         glare_note = check_sky_glare(lc_coll, lc_clean, t_dip)
         catalog_info = f"{cat_note} | [{glare_note}]"
 
         safe_name = target_name.replace(" ", "_")
-        plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
-        ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
-        ax.set_title(
-            f"{target_name} | {base_verdict}\n"
-            f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
-        )
-        plt.savefig(plot_path, dpi=150, bbox_inches="tight")
-        plt.close()
+        if is_anomaly:
+            plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
+            ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
+            ax.set_title(
+                f"{target_name} | {base_verdict}\n"
+                f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
+            )
+            plt.savefig(plot_path, dpi=150, bbox_inches="tight")
+            plt.close()
+        else:
+            verdict = f"{base_verdict} | {catalog_info}"
+            plot_path = os.path.join(PLOT_DIR, f"{safe_name}_periodic.png")
+            fig, axes = plt.subplots(2, 1, figsize=(10, 7))
+            flat_lc.scatter(ax=axes[0], label="Flattened Flux", s=2, color="black")
+            axes[0].set_title(
+                f"{target_name} | {base_verdict} | UNCATALOGED\n"
+                f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | P={best_period:.4f}d | "
+                f"N={active_transits} | Res: {rem_sigma:.1f}σ | {glare_note}"
+            )
+            folded = flat_lc.fold(period=best_period, epoch_time=best_t0)
+            folded.scatter(ax=axes[1], label="Phase-Folded", s=3, color="navy")
+            axes[1].set_title(f"Folded at P = {best_period:.4f} d (t0 = {best_t0:.4f})")
+            plt.tight_layout()
+            plt.savefig(plot_path, dpi=150, bbox_inches="tight")
+            plt.close(fig)
 
     return {
         "verdict": verdict,
@@ -681,6 +699,8 @@ def run_cycle():
                 )
             else:
                 print(f"  -> {res['verdict']}")
+                if res.get("plot_path"):
+                    print(f"  [Plot] Saved uncataloged periodic plot: {res['plot_path']}")
 
         except Exception as e:
             print(f"  [Error] {target}: {e}")
