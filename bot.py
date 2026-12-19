@@ -580,5 +580,4 @@ def run_cycle():
 
 
 if __name__ == "__main__":
-    run_cycle():
     run_cycle()
