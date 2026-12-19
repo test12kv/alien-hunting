@@ -469,11 +469,51 @@ def analyze_star(target_name):
             "rem_sigma": round(min_sigma, 2),
         }
 
-    baseline = float(np.nanmax(flat_lc.time.value) - np.nanmin(flat_lc.time.value))
-    max_p = min(25.0, max(1.5, baseline * 0.8))
-    periods = np.linspace(0.6, max_p, 2500)
-    bls = flat_lc.to_periodogram(method="bls", period=periods, duration=[0.05, 0.1, 0.2, 0.4])
+    # Pick the largest contiguous observing block to avoid multi-hundred-day gap aliasing
+    t_all = flat_lc.time.value
+    block_gaps = np.where(np.diff(t_all) > 30.0)[0]
+    block_bounds = np.concatenate(([0], block_gaps + 1, [len(t_all)]))
+    best_slice = max(
+        (slice(s, e) for s, e in zip(block_bounds[:-1], block_bounds[1:])),
+        key=lambda sl: sl.stop - sl.start,
+    )
+    anchor_lc = flat_lc[best_slice]
+    anchor_base = float(np.nanmax(anchor_lc.time.value) - np.nanmin(anchor_lc.time.value))
+    max_p = min(25.0, max(1.0, anchor_base * 0.8))
 
+    # Stage 1: Uniform FREQUENCY grid on anchor block (fast, gap-free)
+    freqs_init = np.linspace(1.0 / max_p, 1.0 / 0.6, 3000)
+    periods_init = (1.0 / freqs_init)[::-1]
+    durs = [0.05, 0.1, 0.2, 0.4, 0.55]
+    durs_init = [d for d in durs if d < float(periods_init[0]) * 0.8] or [min(0.05, float(periods_init[0]) * 0.4)]
+    bls_init = anchor_lc.to_periodogram(method="bls", period=periods_init, duration=durs_init)
+    p_init = float(bls_init.period_at_max_power.value)
+    dur_init = float(bls_init.duration_at_max_power.value)
+
+    # Stage 2: Fine frequency refinement on FULL light curve (keeps phase aligned across 700d+ gaps)
+    full_base = float(np.nanmax(t_all) - np.nanmin(t_all))
+    best_bls = bls_init
+    best_power = -1.0
+    for mult in (0.5, 1.0, 2.0):
+        p_cand = p_init * mult
+        if p_cand < 0.5 or p_cand > 30.0:
+            continue
+        f_center = 1.0 / p_cand
+        df_half = max(0.02 * f_center, 0.5 / max(anchor_base, 1.0))
+        df_step = max(0.15 * dur_init / max(full_base * p_cand, 1.0), (2.0 * df_half) / 2500.0)
+        n_pts = int(np.clip(np.ceil(2.0 * df_half / df_step), 300, 2500))
+        f_lo = max(1.0 / 35.0, f_center - df_half)
+        f_hi = min(1.0 / 0.4, f_center + df_half)
+        p_fine = (1.0 / np.linspace(f_lo, f_hi, n_pts))[::-1]
+        p_min_fine = float(p_fine[0])
+        d_fine = [d for d in durs if d < p_min_fine * 0.8] or [min(0.05, p_min_fine * 0.4)]
+        bls_try = flat_lc.to_periodogram(method="bls", period=p_fine, duration=d_fine)
+        pwr = float(np.nanmax(bls_try.power.value))
+        if pwr > best_power:
+            best_power = pwr
+            best_bls = bls_try
+
+    bls = best_bls
     best_period = float(bls.period_at_max_power.value)
     best_dur = float(bls.duration_at_max_power.value)
     best_t0 = float(bls.transit_time_at_max_power.value)
@@ -488,7 +528,7 @@ def analyze_star(target_name):
     active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
 
     mask = flat_lc.create_transit_mask(
-        period=best_period, transit_time=best_t0, duration=best_dur * 1.8
+        period=best_period, transit_time=best_t0, duration=best_dur * 2.2
     )
     rem_flux = flux[~mask]
     if len(rem_flux) > 100:
@@ -502,33 +542,25 @@ def analyze_star(target_name):
         base_verdict = "Periodic (Planet/Binary)"
         is_anomaly = False
     elif active_transits >= 2 and len(rem_flux) > 200:
+        # Phase-locked secondary eclipse check (handles eccentric EBs & multi-year gaps)
         is_secondary_eb = False
         try:
-            rem_lc = flat_lc[~mask]
-            p_lo = max(0.5, best_period * 0.95)
-            p_hi = min(max_p, max(p_lo + 0.1, best_period * 1.05))
-            durs2 = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
-            bls2 = rem_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 200), duration=durs2)
-
-            sec_p = float(bls2.period_at_max_power.value)
-            sec_dur = float(bls2.duration_at_max_power.value)
-            sec_t0 = float(bls2.transit_time_at_max_power.value)
-            stats2 = bls2.compute_stats(
-                bls2.period_at_max_power,
-                bls2.duration_at_max_power,
-                bls2.transit_time_at_max_power,
+            rem_t = flat_lc.time.value[~mask]
+            idx_min = int(np.argmin(rem_flux))
+            sec_t0 = float(rem_t[idx_min])
+            mask2 = flat_lc.create_transit_mask(
+                period=best_period, transit_time=sec_t0, duration=best_dur * 2.2
             )
-            ll2 = np.nan_to_num(stats2["per_transit_log_likelihood"])
-            max_ll2 = np.max(ll2) if len(ll2) > 0 else 0.0
-            sec_transits = int(np.sum(ll2 > 0.25 * max_ll2)) if max_ll2 > 0 else 0
-
-            mask2 = flat_lc.create_transit_mask(period=sec_p, transit_time=sec_t0, duration=sec_dur * 1.8)
+            sec_dip_mask = mask2 & (flux < median - 5.0 * sigma_noise)
+            sec_dip_cycles = np.unique(
+                np.floor((flat_lc.time.value[sec_dip_mask] - sec_t0 + 0.5 * best_period) / best_period).astype(int)
+            )
             rem_flux2 = flux[~(mask | mask2)]
-            if len(rem_flux2) > 100:
+            if len(sec_dip_cycles) >= 2 and len(rem_flux2) > 100:
                 r2_med = np.median(rem_flux2)
                 r2_mad = np.median(np.abs(rem_flux2 - r2_med)) + 1e-9
                 rem_sigma2 = float((r2_med - np.min(rem_flux2)) / (1.4826 * r2_mad))
-                if sec_transits >= 2 and rem_sigma2 < 5.0:
+                if rem_sigma2 < 5.0:
                     is_secondary_eb = True
                     rem_sigma = rem_sigma2
         except Exception:
@@ -596,38 +628,72 @@ def analyze_star(target_name):
     }
 
 
-def auto_refill_queue(queue_ws, existing_targets, count=10):
-    sector = random.randint(1, 70)
-    print(f"Queue empty! Fetching fresh TESS stars from Sector {sector}...")
-    obs = Observations.query_criteria(
-        obs_collection="TESS",
-        provenance_name="SPOC",
-        sequence_number=sector,
-        dataproduct_type="timeseries",
-    )
-    if obs is None or len(obs) == 0:
-        print("  No observations returned for that sector.")
+def auto_refill_queue(queue_ws, existing_targets, rows=None, count=10, max_sector_tries=5):
+    """Refill queue directly into A:B below the last used row, retrying multiple sectors."""
+    chosen = []
+    tried = set()
+    print("Queue empty! Fetching fresh TESS SPOC stars...")
+
+    for _ in range(max_sector_tries):
+        choices = [s for s in range(1, 71) if s not in tried]
+        if not choices:
+            break
+        sector = random.choice(choices)
+        tried.add(sector)
+        print(f"  Trying Sector {sector}...")
+        try:
+            obs = Observations.query_criteria(
+                obs_collection="TESS",
+                provenance_name="SPOC",
+                sequence_number=sector,
+                dataproduct_type="timeseries",
+            )
+        except Exception as e:
+            print(f"    [MAST sector {sector} err] {e}")
+            continue
+
+        if obs is None or len(obs) == 0:
+            print(f"    No observations returned for Sector {sector}.")
+            continue
+
+        candidates = []
+        for t in obs["target_name"]:
+            t_str = str(t).strip()
+            if t_str.isdigit():
+                tic_name = f"TIC {t_str}"
+                if tic_name not in existing_targets:
+                    candidates.append(tic_name)
+
+        candidates = list(dict.fromkeys(candidates))
+        if not candidates:
+            print(f"    No new candidates in Sector {sector}.")
+            continue
+
+        chosen = random.sample(candidates, min(count, len(candidates)))
+        break
+
+    if not chosen:
+        print("  Could not find any new candidates after retrying sectors.")
         return 0
 
-    candidates = []
-    for t in obs["target_name"]:
-        t_str = str(t).strip()
-        if t_str.isdigit():
-            tic_name = f"TIC {t_str}"
-            if tic_name not in existing_targets:
-                candidates.append(tic_name)
+    if rows is None:
+        rows = queue_ws.get_all_values()
+    last_used_row = 1
+    for idx, r in enumerate(rows, start=1):
+        if any(cell.strip() for cell in r):
+            last_used_row = idx
 
-    candidates = list(dict.fromkeys(candidates))
-    if not candidates:
-        print("  No new candidates found in that sector.")
-        return 0
+    next_row = last_used_row + 1
+    end_row = next_row + len(chosen) - 1
+    if end_row > queue_ws.row_count:
+        queue_ws.add_rows(end_row - queue_ws.row_count)
 
-    chosen = random.sample(candidates, min(count, len(candidates)))
-    queue_ws.append_rows(
-        [[t, "Pending"] for t in chosen],
+    queue_ws.update(
+        range_name=f"A{next_row}:B{end_row}",
+        values=[[t, "Pending"] for t in chosen],
         value_input_option="USER_ENTERED",
     )
-    print(f"  Added {len(chosen)} new stars to Queue.")
+    print(f"  Added {len(chosen)} new stars to Queue (A{next_row}:B{end_row}).")
     return len(chosen)
 
 
@@ -649,7 +715,7 @@ def run_cycle():
             pending_rows.append((row_idx, target))
 
     if not pending_rows:
-        added = auto_refill_queue(queue_ws, existing_targets, count=AUTO_REFILL_COUNT)
+        added = auto_refill_queue(queue_ws, existing_targets, rows=rows, count=AUTO_REFILL_COUNT)
         if added == 0:
             return
         rows = queue_ws.get_all_values()
