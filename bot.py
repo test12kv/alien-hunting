@@ -19,6 +19,7 @@ CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
 MAX_STARS_PER_CYCLE = 5
 AUTO_REFILL_COUNT = 10
+MIN_TMAG = 6.5  # Skip super-bright stars (<6.5 mag) that saturate TESS pixels & cause bleed trails
 
 VIZIER_TAP = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
 SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
@@ -49,12 +50,21 @@ def fetch_lightcurve(target_name):
     if lc_coll is None or len(lc_coll) == 0:
         return None, None, None, None, "Download Failed"
 
+    first_lc = lc_coll[0]
+
+    # Block stars bright enough to saturate TESS's CCD sensor
+    tmag = first_lc.meta.get("TESSMAG") or first_lc.meta.get("KEPMAG")
+    try:
+        if tmag is not None and float(tmag) < MIN_TMAG:
+            return None, None, None, None, f"Too Bright / Saturated (mag {float(tmag):.2f})"
+    except Exception:
+        pass
+
     ra, dec = None, None
     try:
         ra = float(subset.table["s_ra"][0])
         dec = float(subset.table["s_dec"][0])
     except Exception:
-        first_lc = lc_coll[0]
         ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
         dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
 
@@ -130,6 +140,7 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
         print(f"    [Glare chk err] {e}")
 
     return " | ".join(warnings) if warnings else "Clean Sky"
+
 
 def _tap_query(endpoint, adql, timeout=12):
     r = requests.get(
@@ -410,7 +421,6 @@ def analyze_star(target_name):
         base_verdict = "APERIODIC ANOMALY"
         is_anomaly = True
 
-    # Run catalog lookup for ALL dipping stars (both Periodic and Aperiodic!)
     cat_note = lookup_star_catalogs(target_name, ra=ra, dec=dec)
     verdict = f"{base_verdict} | {cat_note}"
 
@@ -558,9 +568,6 @@ def run_cycle():
 
         time.sleep(1.5)
 
-
-if __name__ == "__main__":
-    run_cycle()
 
 if __name__ == "__main__":
     run_cycle()
