@@ -91,22 +91,21 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
         edges = [tc[0], tc[-1]]
         for g in gaps:
             edges.extend([tc[g], tc[g + 1]])
-        min_edge_dist = float(np.min(np.abs(np.array(edges) - t_dip)))
-        if min_edge_dist < 0.5:
+        if float(np.min(np.abs(np.array(edges) - t_dip))) < 0.5:
             warnings.append("WARN: Near Gap Edge")
     except Exception:
         pass
 
     try:
         for seg in lc_coll:
-            st = seg.time.value
+            st = np.asarray(seg.time.value, dtype=float)
             if len(st) == 0 or not (np.nanmin(st) - 0.2 <= t_dip <= np.nanmax(st) + 0.2):
                 continue
             if "sap_bkg" not in seg.colnames:
                 break
 
-            bkg = seg["sap_bkg"].value
-            flx = seg.flux.value
+            bkg = np.asarray(seg["sap_bkg"].value, dtype=float)
+            flx = np.asarray(seg.flux.value, dtype=float)
             good = np.isfinite(st) & np.isfinite(bkg) & np.isfinite(flx)
             st, bkg, flx = st[good], bkg[good], flx[good]
 
@@ -124,14 +123,13 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
                 if corr_win.sum() >= 10 and np.std(flx[corr_win]) > 0 and np.std(bkg[corr_win]) > 0:
                     corr = float(np.corrcoef(flx[corr_win], bkg[corr_win])[0, 1])
 
-                if bkg_sigma >= 8.0 and (bkg_pct >= 3.0 or corr <= -0.5):
+                if (bkg_sigma >= 5.0 and bkg_pct >= 3.0) or (bkg_pct >= 15.0) or (corr <= -0.5 and bkg_sigma >= 4.0):
                     warnings.append(f"WARN: Sky Glare +{bkg_pct:.0f}% ({bkg_sigma:.0f}σ)")
             break
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"    [Glare chk err] {e}")
 
     return " | ".join(warnings) if warnings else "Clean Sky"
-
 
 def _tap_query(endpoint, adql, timeout=12):
     r = requests.get(
