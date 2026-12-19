@@ -25,7 +25,7 @@ except Exception:
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
-MAX_STARS_PER_CYCLE = 5
+MAX_STARS_PER_CYCLE = 10
 AUTO_REFILL_COUNT = 10
 MIN_TMAG = 6.5  # Skip super-bright stars (<6.5 mag) that saturate TESS pixels & cause bleed trails
 
