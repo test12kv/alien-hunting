@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import random
 from datetime import datetime, timezone
@@ -14,13 +13,6 @@ import gspread
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 from astroquery.mast import Observations
-from astroquery.vizier import Vizier
-
-# Force unbuffered stdout so GitHub Actions prints logs in real time
-try:
-    sys.stdout.reconfigure(line_buffering=True)
-except Exception:
-    pass
 
 SHEET_NAME = "Alien Hunter Mission Control"  # <-- Must match your Google Sheet title!
 CREDS_FILE = "service_account.json"
@@ -29,51 +21,10 @@ MAX_STARS_PER_CYCLE = 10
 AUTO_REFILL_COUNT = 10
 MIN_TMAG = 6.5  # Skip super-bright stars (<6.5 mag) that saturate TESS pixels & cause bleed trails
 
-# Harvard CfA mirrors first (CDS Strasbourg has been timing out / returning 404 from CI runners)
-VIZIER_MIRRORS = [
-    "vizier.cfa.harvard.edu",
-    "vizier.nao.ac.jp",
-    "vizier.cds.unistra.fr",
-]
-SIMBAD_TAPS = [
-    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
-    "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
-]
-HTTP_HEADERS = {"User-Agent": "alien-hunter-bot/1.0 (lightkurve survey)"}
+VIZIER_TAP = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
 
 os.makedirs(PLOT_DIR, exist_ok=True)
-
-
-def _clean_val(val):
-    """Normalize None, masked numpy values, bytes, and placeholder strings."""
-    if val is None or np.ma.is_masked(val):
-        return None
-    if hasattr(val, "value"):
-        val = val.value
-    if isinstance(val, bytes):
-        val = val.decode("utf-8", errors="replace")
-    if isinstance(val, str):
-        s = val.strip()
-        if s in ("", "--", "nan", "NaN", "None"):
-            return None
-        return s
-    try:
-        if isinstance(val, (float, np.floating)) and not np.isfinite(val):
-            return None
-    except Exception:
-        pass
-    return val
-
-
-def _safe_float(val):
-    v = _clean_val(val)
-    if v is None:
-        return None
-    try:
-        f = float(v)
-        return f if np.isfinite(f) else None
-    except Exception:
-        return None
 
 
 def fetch_lightcurve(target_name):
@@ -102,25 +53,20 @@ def fetch_lightcurve(target_name):
     first_lc = lc_coll[0]
 
     # Block stars bright enough to saturate TESS's CCD sensor
-    tmag = first_lc.meta.get("TESSMAG")
-    if tmag is None:
-        tmag = first_lc.meta.get("KEPMAG")
-    tmag_val = _safe_float(tmag)
-    if tmag_val is not None and tmag_val < MIN_TMAG:
-        return None, None, None, None, f"Too Bright / Saturated (mag {tmag_val:.2f})"
-
-    ra, dec = None, None
+    tmag = first_lc.meta.get("TESSMAG") or first_lc.meta.get("KEPMAG")
     try:
-        ra_cand = _safe_float(subset.table["s_ra"][0])
-        dec_cand = _safe_float(subset.table["s_dec"][0])
-        if ra_cand is not None and dec_cand is not None:
-            ra, dec = ra_cand, dec_cand
+        if tmag is not None and float(tmag) < MIN_TMAG:
+            return None, None, None, None, f"Too Bright / Saturated (mag {float(tmag):.2f})"
     except Exception:
         pass
 
-    if ra is None or dec is None:
-        ra = _safe_float(first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None)))
-        dec = _safe_float(first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None)))
+    ra, dec = None, None
+    try:
+        ra = float(subset.table["s_ra"][0])
+        dec = float(subset.table["s_dec"][0])
+    except Exception:
+        ra = first_lc.meta.get("RA_OBJ", getattr(first_lc, "ra", None))
+        dec = first_lc.meta.get("DEC_OBJ", getattr(first_lc, "dec", None))
 
     lc = lc_coll.stitch().remove_nans()
     return lc, lc_coll, ra, dec, "OK"
@@ -196,11 +142,10 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
     return " | ".join(warnings) if warnings else "Clean Sky"
 
 
-def _tap_query(endpoint, adql, timeout=20):
+def _tap_query(endpoint, adql, timeout=12):
     r = requests.get(
         endpoint,
         params={"request": "doQuery", "lang": "adql", "format": "json", "query": adql},
-        headers=HTTP_HEADERS,
         timeout=timeout,
     )
     r.raise_for_status()
@@ -209,61 +154,21 @@ def _tap_query(endpoint, adql, timeout=20):
     return [dict(zip(cols, row)) for row in js.get("data", [])]
 
 
-def _vizier_cone(catalog, coord, radius_arcsec=15.0, row_limit=3):
-    """Query VizieR across mirrors via VOTable (bypasses tapvizier timeouts)."""
-    global VIZIER_MIRRORS
-    last_err = None
-    for server in list(VIZIER_MIRRORS):
-        try:
-            v = Vizier(columns=["*"], row_limit=row_limit)
-            v.VIZIER_SERVER = server
-            v.TIMEOUT = 20
-            tables = v.query_region(coord, radius=radius_arcsec * u.arcsec, catalog=catalog)
-            if VIZIER_MIRRORS[0] != server:
-                VIZIER_MIRRORS = [server] + [m for m in VIZIER_MIRRORS if m != server]
-            if tables and len(tables) > 0:
-                t = tables[0]
-                return [{col: _clean_val(t[col][i]) for col in t.colnames} for i in range(len(t))]
-            return []
-        except Exception as e:
-            print(f"    [VizieR {server} err] {e}")
-            last_err = e
-    raise last_err
-
-
-def _simbad_query(adql, timeout=20):
-    """Query SIMBAD TAP across mirrors, promoting whichever mirror works."""
-    global SIMBAD_TAPS
-    last_err = None
-    for url in list(SIMBAD_TAPS):
-        try:
-            rows = _tap_query(url, adql, timeout=timeout)
-            if SIMBAD_TAPS[0] != url:
-                SIMBAD_TAPS = [url] + [u_ for u_ in SIMBAD_TAPS if u_ != url]
-            return rows
-        except Exception as e:
-            print(f"    [SIMBAD {url} err] {e}")
-            last_err = e
-    raise last_err
-
-
 def lookup_star_catalogs(target_name, ra=None, dec=None):
-    """Query NASA TOI, AAVSO VSX, TESS EBs, ASAS-SN, Gaia DR3, and SIMBAD."""
+    """Query NASA TOI, TESS EBs (2022 & 2025), ASAS-SN, Gaia DR3, LIVE VSX, and SIMBAD."""
     notes = []
-    errors = []
     upper = target_name.upper().strip()
     tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
 
     coord = None
-    ra_deg = _safe_float(ra)
-    dec_deg = _safe_float(dec)
-    if ra_deg is not None and dec_deg is not None:
+    if ra is not None and dec is not None:
         try:
-            coord = SkyCoord(ra_deg, dec_deg, unit="deg")
+            coord = SkyCoord(float(ra), float(dec), unit="deg")
+            ra_deg, dec_deg = float(ra), float(dec)
         except Exception:
             coord = None
 
-    print(f"    [Lookup] {target_name} @ ra={ra_deg}, dec={dec_deg}")
+    print(f"    [Lookup] {target_name} @ ra={ra}, dec={dec}")
 
     # 1. NASA Exoplanet Archive (TOIs / Confirmed Planets)
     if tic_num and tic_num.isdigit():
@@ -272,24 +177,18 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
                 f"?query=select+toi,tfopwg_disp,pl_orbper+from+toi+where+tid={tic_num}&format=json"
             )
-            r = requests.get(url, headers=HTTP_HEADERS, timeout=20)
-            if r.status_code == 200:
-                data = r.json()
-                if data:
-                    d = data[0]
-                    disp = _clean_val(d.get("tfopwg_disp")) or "?"
-                    per = _safe_float(d.get("pl_orbper"))
-                    per_str = f", P={per:.2f}d" if per is not None else ""
-                    notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
-            else:
-                print(f"    [Lookup TOI HTTP {r.status_code}]")
-                errors.append(f"TOI-{r.status_code}")
+            r = requests.get(url, timeout=12)
+            if r.status_code == 200 and r.json():
+                d = r.json()[0]
+                disp = d.get("tfopwg_disp", "?")
+                per = d.get("pl_orbper")
+                per_str = f", P={float(per):.2f}d" if per else ""
+                notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
         except Exception as e:
             print(f"    [Lookup TOI err] {e}")
-            errors.append("TOI")
 
+    # 2. LIVE AAVSO VSX API (15 arcsec = 0.0042 deg)
     if coord is not None:
-        # 2. LIVE AAVSO VSX API (radius in degrees: 0.0056 deg ≈ 20 arcsec)
         try:
             r = requests.get(
                 "https://www.aavso.org/vsx/index.php",
@@ -297,119 +196,107 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                     "view": "api.list",
                     "ra": f"{ra_deg:.6f}",
                     "dec": f"{dec_deg:.6f}",
-                    "radius": "0.0056",
+                    "radius": "0.0042",
                     "format": "json",
                 },
-                headers=HTTP_HEADERS,
-                timeout=20,
+                timeout=12,
             )
             if r.status_code == 200:
-                js = r.json()
-                vsx_root = js.get("VSXObjects") if isinstance(js, dict) else None
-                objs = vsx_root.get("VSXObject", []) if isinstance(vsx_root, dict) else []
+                objs = r.json().get("VSXObjects", {}).get("VSXObject", [])
                 if isinstance(objs, dict):
                     objs = [objs]
-                valid_objs = []
-                for o in objs:
-                    o_ra = _safe_float(o.get("RA2000"))
-                    o_dec = _safe_float(o.get("Declination2000"))
-                    if o_ra is not None and o_dec is not None:
-                        sep = coord.separation(SkyCoord(o_ra, o_dec, unit="deg")).arcsec
-                        valid_objs.append((sep, o))
-                if valid_objs:
-                    sep, best = min(valid_objs, key=lambda x: x[0])
-                    p_val = _safe_float(best.get("Period"))
-                    per_str = f", P={p_val:.2f}d" if p_val is not None else ""
-                    vtype = _clean_val(best.get("VariabilityType")) or "?"
-                    notes.append(f"VSX: {best.get('Name')} [{vtype}{per_str}, {sep:.1f}\"]")
-            else:
-                print(f"    [Lookup VSX HTTP {r.status_code}]")
-                errors.append(f"VSX-{r.status_code}")
+                if objs:
+                    best = min(
+                        objs,
+                        key=lambda o: coord.separation(SkyCoord(float(o["RA2000"]), float(o["Declination2000"]), unit="deg")).arcsec,
+                    )
+                    sep = coord.separation(SkyCoord(float(best["RA2000"]), float(best["Declination2000"]), unit="deg")).arcsec
+                    p_val = best.get("Period")
+                    per_str = f", P={float(p_val):.2f}d" if p_val else ""
+                    notes.append(f"VSX: {best.get('Name')} [{best.get('VariabilityType', '?')}{per_str}, {sep:.1f}\"]")
         except Exception as e:
             print(f"    [Lookup VSX err] {e}")
-            errors.append("VSX")
 
-        # 3. TESS EB Catalog (Prsa+ 2022) via VizieR mirror cone search
+    if coord is not None:
+        # 3. TESS EB Catalog (Prsa+ 2022)
         try:
-            rows = _vizier_cone("J/ApJS/258/16/tess-ebs", coord, radius_arcsec=15.0, row_limit=1)
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 1 * FROM \"J/ApJS/258/16/tess-ebs\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
             if rows:
                 row = rows[0]
-                per_val = next((_safe_float(row.get(k)) for k in ("Per", "Period", "P0") if _safe_float(row.get(k)) is not None), None)
-                per_str = f" (P={per_val:.2f}d)" if per_val is not None else ""
+                per_val = next((row.get(k) for k in ("Per", "Period", "P0") if row.get(k) is not None), None)
+                per_str = f" (P={float(per_val):.2f}d)" if per_val is not None else ""
                 notes.append(f"TESS EB{per_str}")
         except Exception as e:
             print(f"    [Lookup TESS-EB err] {e}")
-            errors.append("TESS-EB")
 
         # 4. TESS Ten Thousand EB Catalog (Kostov+ 2025)
         try:
-            rows = _vizier_cone("J/ApJS/279/50/table2", coord, radius_arcsec=15.0, row_limit=1)
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 1 * FROM \"J/ApJS/279/50/table2\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
             if rows:
                 notes.append("TESS-10k EB")
         except Exception as e:
             print(f"    [Lookup TESS-10k err] {e}")
-            errors.append("TESS-10k")
 
         # 5. ASAS-SN Variable Stars (II/366/catalog)
         try:
-            rows = _vizier_cone("II/366/catalog", coord, radius_arcsec=15.0, row_limit=3)
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 3 * FROM \"II/366/catalog\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
+            )
             if rows:
                 row = rows[0]
-                a_id = _clean_val(row.get("ASASSN-V")) or _clean_val(row.get("Name")) or "ASAS-SN"
-                a_type = _clean_val(row.get("Type")) or "?"
-                p_val = _safe_float(row.get("Per"))
-                per_str = f", P={p_val:.2f}d" if p_val is not None else ""
+                a_id = row.get("ASASSN-V") or row.get("Name") or "ASAS-SN"
+                a_type = row.get("Type") or "?"
+                p_val = row.get("Per")
+                per_str = f", P={float(p_val):.2f}d" if p_val is not None else ""
                 notes.append(f"ASAS-SN: {a_id} [{a_type}{per_str}]")
         except Exception as e:
             print(f"    [Lookup ASAS-SN err] {e}")
-            errors.append("ASAS-SN")
 
         # 6. Gaia DR3 Eclipsing Binaries (I/358/veb) & Variables (I/358/vclassre)
         try:
-            rows = _vizier_cone("I/358/veb", coord, radius_arcsec=10.0, row_limit=1)
+            rows = _tap_query(
+                VIZIER_TAP,
+                f"SELECT TOP 1 * FROM \"I/358/veb\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
+            )
             if rows:
-                f_val = _safe_float(rows[0].get("Freq"))
-                per_str = f" (P={1.0 / f_val:.2f}d)" if f_val and f_val > 0 else ""
+                f_val = rows[0].get("Freq")
+                per_str = f" (P={1.0 / float(f_val):.2f}d)" if f_val and float(f_val) > 0 else ""
                 notes.append(f"Gaia DR3 EB{per_str}")
             else:
-                rows2 = _vizier_cone("I/358/vclassre", coord, radius_arcsec=10.0, row_limit=1)
+                rows2 = _tap_query(
+                    VIZIER_TAP,
+                    f"SELECT TOP 1 * FROM \"I/358/vclassre\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
+                )
                 if rows2:
-                    cls = _clean_val(rows2[0].get("Class")) or "?"
-                    notes.append(f"Gaia DR3 Var [{cls}]")
+                    notes.append(f"Gaia DR3 Var [{rows2[0].get('Class', '?')}]")
         except Exception as e:
             print(f"    [Lookup Gaia err] {e}")
-            errors.append("Gaia")
 
-        # 7. SIMBAD (TAP cone search with mirror fallback; check all 5 rows for non-generic otype)
+        # 7. SIMBAD (direct TAP cone search)
         try:
-            rows = _simbad_query(
-                f"SELECT TOP 5 main_id, otype, ra, dec FROM basic "
-                f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0042))"
+            rows = _tap_query(
+                SIMBAD_TAP,
+                f"SELECT TOP 5 main_id, otype, ra, dec FROM basic WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
             )
-            ranked = []
-            for rw in rows:
-                s_ra = _safe_float(rw.get("ra"))
-                s_dec = _safe_float(rw.get("dec"))
-                if s_ra is not None and s_dec is not None:
-                    sep = coord.separation(SkyCoord(s_ra, s_dec, unit="deg")).arcsec
-                    ranked.append((sep, rw))
-            ranked.sort(key=lambda x: x[0])
-            for sep, cand in ranked:
-                otype = _clean_val(cand.get("otype"))
-                if otype and otype != "*":
-                    notes.append(f"SIMBAD: {cand.get('main_id')} [{otype}, {sep:.1f}\"]")
-                    break
+            if rows:
+                best = min(
+                    rows,
+                    key=lambda rw: coord.separation(SkyCoord(float(rw["ra"]), float(rw["dec"]), unit="deg")).arcsec,
+                )
+                otype = str(best.get("otype") or "").strip()
+                if otype and otype not in ("--", "nan", "*"):
+                    notes.append(f"SIMBAD: {best.get('main_id')} [{otype}]")
         except Exception as e:
             print(f"    [Lookup SIMBAD err] {e}")
-            errors.append("SIMBAD")
-    else:
-        errors.append("NO-COORDS")
 
-    if notes:
-        return " | ".join(notes)
-    if errors:
-        return f"LOOKUP FAILED ({', '.join(errors)})"
-    return "UNCATALOGED / UNKNOWN!"
+    return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
 
 
 def analyze_star(target_name):
@@ -469,66 +356,52 @@ def analyze_star(target_name):
             "rem_sigma": round(min_sigma, 2),
         }
 
-    # Pick the largest contiguous observing block to avoid multi-hundred-day gap aliasing
-    t_all = flat_lc.time.value
-    block_gaps = np.where(np.diff(t_all) > 30.0)[0]
-    block_bounds = np.concatenate(([0], block_gaps + 1, [len(t_all)]))
-    best_slice = max(
-        (slice(s, e) for s, e in zip(block_bounds[:-1], block_bounds[1:])),
-        key=lambda sl: sl.stop - sl.start,
-    )
-    anchor_lc = flat_lc[best_slice]
-    anchor_base = float(np.nanmax(anchor_lc.time.value) - np.nanmin(anchor_lc.time.value))
-    max_p = min(25.0, max(1.0, anchor_base * 0.8))
+    # --- Pass 1A: Search on a local ±45d window around deepest dip (immune to multi-year drift!) ---
+    t_dip = float(flat_lc.time.value[np.argmin(flux)])
+    local_mask = np.abs(flat_lc.time.value - t_dip) <= 45.0
+    local_lc = flat_lc[local_mask] if np.sum(local_mask) >= 500 else flat_lc
 
-    # Stage 1: Uniform FREQUENCY grid on anchor block (fast, gap-free)
-    freqs_init = np.linspace(1.0 / max_p, 1.0 / 0.6, 3000)
-    periods_init = (1.0 / freqs_init)[::-1]
-    durs = [0.05, 0.1, 0.2, 0.4, 0.55]
-    durs_init = [d for d in durs if d < float(periods_init[0]) * 0.8] or [min(0.05, float(periods_init[0]) * 0.4)]
-    bls_init = anchor_lc.to_periodogram(method="bls", period=periods_init, duration=durs_init)
-    p_init = float(bls_init.period_at_max_power.value)
-    dur_init = float(bls_init.duration_at_max_power.value)
+    loc_base = float(np.nanmax(local_lc.time.value) - np.nanmin(local_lc.time.value))
+    max_p = min(25.0, max(1.5, loc_base * 0.8))
+    bls_loc = local_lc.to_periodogram(method="bls", period=np.linspace(0.6, max_p, 2500), duration=[0.05, 0.1, 0.2, 0.4])
+    coarse_p = float(bls_loc.period_at_max_power.value)
 
-    # Stage 2: Fine frequency refinement on FULL light curve (keeps phase aligned across 700d+ gaps)
-    full_base = float(np.nanmax(t_all) - np.nanmin(t_all))
-    best_bls = bls_init
+    # --- Pass 1B: Fine-tune period across ALL years & check P/2, P/3 harmonics ---
+    best_bls = None
     best_power = -1.0
-    for mult in (0.5, 1.0, 2.0):
-        p_cand = p_init * mult
-        if p_cand < 0.5 or p_cand > 30.0:
+    for cand in (coarse_p, coarse_p / 2.0, coarse_p / 3.0):
+        if cand < 0.55:
             continue
-        f_center = 1.0 / p_cand
-        df_half = max(0.02 * f_center, 0.5 / max(anchor_base, 1.0))
-        df_step = max(0.15 * dur_init / max(full_base * p_cand, 1.0), (2.0 * df_half) / 2500.0)
-        n_pts = int(np.clip(np.ceil(2.0 * df_half / df_step), 300, 2500))
-        f_lo = max(1.0 / 35.0, f_center - df_half)
-        f_hi = min(1.0 / 0.4, f_center + df_half)
-        p_fine = (1.0 / np.linspace(f_lo, f_hi, n_pts))[::-1]
-        p_min_fine = float(p_fine[0])
-        d_fine = [d for d in durs if d < p_min_fine * 0.8] or [min(0.05, p_min_fine * 0.4)]
-        bls_try = flat_lc.to_periodogram(method="bls", period=p_fine, duration=d_fine)
-        pwr = float(np.nanmax(bls_try.power.value))
-        if pwr > best_power:
-            best_power = pwr
-            best_bls = bls_try
+        try:
+            p_lo = max(0.5, cand * 0.96)
+            p_hi = min(26.0, max(p_lo + 0.05, cand * 1.04))
+            durs = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
+            bls_fine = flat_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 800), duration=durs)
+            pwr = float(bls_fine.max_power.value)
+            if pwr > best_power:
+                best_power = pwr
+                best_bls = bls_fine
+        except Exception:
+            pass
 
-    bls = best_bls
-    best_period = float(bls.period_at_max_power.value)
-    best_dur = float(bls.duration_at_max_power.value)
-    best_t0 = float(bls.transit_time_at_max_power.value)
+    if best_bls is None:
+        best_bls = bls_loc
 
-    stats = bls.compute_stats(
-        bls.period_at_max_power,
-        bls.duration_at_max_power,
-        bls.transit_time_at_max_power,
+    best_period = float(best_bls.period_at_max_power.value)
+    best_dur = float(best_bls.duration_at_max_power.value)
+    best_t0 = float(best_bls.transit_time_at_max_power.value)
+
+    stats = best_bls.compute_stats(
+        best_bls.period_at_max_power,
+        best_bls.duration_at_max_power,
+        best_bls.transit_time_at_max_power,
     )
     ll = np.nan_to_num(stats["per_transit_log_likelihood"])
     max_ll = np.max(ll) if len(ll) > 0 else 0.0
     active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
 
     mask = flat_lc.create_transit_mask(
-        period=best_period, transit_time=best_t0, duration=best_dur * 2.2
+        period=best_period, transit_time=best_t0, duration=best_dur * 1.8
     )
     rem_flux = flux[~mask]
     if len(rem_flux) > 100:
@@ -542,25 +415,34 @@ def analyze_star(target_name):
         base_verdict = "Periodic (Planet/Binary)"
         is_anomaly = False
     elif active_transits >= 2 and len(rem_flux) > 200:
-        # Phase-locked secondary eclipse check (handles eccentric EBs & multi-year gaps)
+        # --- Pass 2: Fine search for secondary eclipses at the exact refined period ---
         is_secondary_eb = False
         try:
-            rem_t = flat_lc.time.value[~mask]
-            idx_min = int(np.argmin(rem_flux))
-            sec_t0 = float(rem_t[idx_min])
-            mask2 = flat_lc.create_transit_mask(
-                period=best_period, transit_time=sec_t0, duration=best_dur * 2.2
+            rem_lc = flat_lc[~mask]
+            p_lo = max(0.5, best_period * 0.985)
+            p_hi = min(26.0, max(p_lo + 0.02, best_period * 1.015))
+            durs2 = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
+            bls2 = rem_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 500), duration=durs2)
+
+            sec_p = float(bls2.period_at_max_power.value)
+            sec_dur = float(bls2.duration_at_max_power.value)
+            sec_t0 = float(bls2.transit_time_at_max_power.value)
+            stats2 = bls2.compute_stats(
+                bls2.period_at_max_power,
+                bls2.duration_at_max_power,
+                bls2.transit_time_at_max_power,
             )
-            sec_dip_mask = mask2 & (flux < median - 5.0 * sigma_noise)
-            sec_dip_cycles = np.unique(
-                np.floor((flat_lc.time.value[sec_dip_mask] - sec_t0 + 0.5 * best_period) / best_period).astype(int)
-            )
+            ll2 = np.nan_to_num(stats2["per_transit_log_likelihood"])
+            max_ll2 = np.max(ll2) if len(ll2) > 0 else 0.0
+            sec_transits = int(np.sum(ll2 > 0.25 * max_ll2)) if max_ll2 > 0 else 0
+
+            mask2 = flat_lc.create_transit_mask(period=sec_p, transit_time=sec_t0, duration=sec_dur * 1.8)
             rem_flux2 = flux[~(mask | mask2)]
-            if len(sec_dip_cycles) >= 2 and len(rem_flux2) > 100:
+            if len(rem_flux2) > 100:
                 r2_med = np.median(rem_flux2)
                 r2_mad = np.median(np.abs(rem_flux2 - r2_med)) + 1e-9
                 rem_sigma2 = float((r2_med - np.min(rem_flux2)) / (1.4826 * r2_mad))
-                if rem_sigma2 < 5.0:
+                if sec_transits >= 2 and rem_sigma2 < 5.0:
                     is_secondary_eb = True
                     rem_sigma = rem_sigma2
         except Exception:
@@ -581,39 +463,19 @@ def analyze_star(target_name):
 
     plot_path = ""
     catalog_info = ""
-    is_uncataloged_periodic = (not is_anomaly) and (cat_note == "UNCATALOGED / UNKNOWN!")
-
-    if is_anomaly or is_uncataloged_periodic:
-        t_dip = float(flat_lc.time.value[np.argmin(flux)])
+    if is_anomaly:
         glare_note = check_sky_glare(lc_coll, lc_clean, t_dip)
         catalog_info = f"{cat_note} | [{glare_note}]"
 
         safe_name = target_name.replace(" ", "_")
-        if is_anomaly:
-            plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
-            ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
-            ax.set_title(
-                f"{target_name} | {base_verdict}\n"
-                f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
-            )
-            plt.savefig(plot_path, dpi=150, bbox_inches="tight")
-            plt.close()
-        else:
-            verdict = f"{base_verdict} | {catalog_info}"
-            plot_path = os.path.join(PLOT_DIR, f"{safe_name}_periodic.png")
-            fig, axes = plt.subplots(2, 1, figsize=(10, 7))
-            flat_lc.scatter(ax=axes[0], label="Flattened Flux", s=2, color="black")
-            axes[0].set_title(
-                f"{target_name} | {base_verdict} | UNCATALOGED\n"
-                f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | P={best_period:.4f}d | "
-                f"N={active_transits} | Res: {rem_sigma:.1f}σ | {glare_note}"
-            )
-            folded = flat_lc.fold(period=best_period, epoch_time=best_t0)
-            folded.scatter(ax=axes[1], label="Phase-Folded", s=3, color="navy")
-            axes[1].set_title(f"Folded at P = {best_period:.4f} d (t0 = {best_t0:.4f})")
-            plt.tight_layout()
-            plt.savefig(plot_path, dpi=150, bbox_inches="tight")
-            plt.close(fig)
+        plot_path = os.path.join(PLOT_DIR, f"{safe_name}.png")
+        ax = flat_lc.scatter(label="Flattened Flux", s=2, color="black")
+        ax.set_title(
+            f"{target_name} | {base_verdict}\n"
+            f"Dip: {min_sigma:.1f}σ | Skew: {flux_skew:.2f} | Residual: {rem_sigma:.1f}σ"
+        )
+        plt.savefig(plot_path, dpi=150, bbox_inches="tight")
+        plt.close()
 
     return {
         "verdict": verdict,
@@ -628,72 +490,38 @@ def analyze_star(target_name):
     }
 
 
-def auto_refill_queue(queue_ws, existing_targets, rows=None, count=10, max_sector_tries=5):
-    """Refill queue directly into A:B below the last used row, retrying multiple sectors."""
-    chosen = []
-    tried = set()
-    print("Queue empty! Fetching fresh TESS SPOC stars...")
-
-    for _ in range(max_sector_tries):
-        choices = [s for s in range(1, 71) if s not in tried]
-        if not choices:
-            break
-        sector = random.choice(choices)
-        tried.add(sector)
-        print(f"  Trying Sector {sector}...")
-        try:
-            obs = Observations.query_criteria(
-                obs_collection="TESS",
-                provenance_name="SPOC",
-                sequence_number=sector,
-                dataproduct_type="timeseries",
-            )
-        except Exception as e:
-            print(f"    [MAST sector {sector} err] {e}")
-            continue
-
-        if obs is None or len(obs) == 0:
-            print(f"    No observations returned for Sector {sector}.")
-            continue
-
-        candidates = []
-        for t in obs["target_name"]:
-            t_str = str(t).strip()
-            if t_str.isdigit():
-                tic_name = f"TIC {t_str}"
-                if tic_name not in existing_targets:
-                    candidates.append(tic_name)
-
-        candidates = list(dict.fromkeys(candidates))
-        if not candidates:
-            print(f"    No new candidates in Sector {sector}.")
-            continue
-
-        chosen = random.sample(candidates, min(count, len(candidates)))
-        break
-
-    if not chosen:
-        print("  Could not find any new candidates after retrying sectors.")
+def auto_refill_queue(queue_ws, existing_targets, count=10):
+    sector = random.randint(1, 90)
+    print(f"Queue empty! Fetching fresh TESS stars from Sector {sector}...")
+    obs = Observations.query_criteria(
+        obs_collection="TESS",
+        provenance_name="SPOC",
+        sequence_number=sector,
+        dataproduct_type="timeseries",
+    )
+    if obs is None or len(obs) == 0:
+        print("  No observations returned for that sector.")
         return 0
 
-    if rows is None:
-        rows = queue_ws.get_all_values()
-    last_used_row = 1
-    for idx, r in enumerate(rows, start=1):
-        if any(cell.strip() for cell in r):
-            last_used_row = idx
+    candidates = []
+    for t in obs["target_name"]:
+        t_str = str(t).strip()
+        if t_str.isdigit():
+            tic_name = f"TIC {t_str}"
+            if tic_name not in existing_targets:
+                candidates.append(tic_name)
 
-    next_row = last_used_row + 1
-    end_row = next_row + len(chosen) - 1
-    if end_row > queue_ws.row_count:
-        queue_ws.add_rows(end_row - queue_ws.row_count)
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        print("  No new candidates found in that sector.")
+        return 0
 
-    queue_ws.update(
-        range_name=f"A{next_row}:B{end_row}",
-        values=[[t, "Pending"] for t in chosen],
+    chosen = random.sample(candidates, min(count, len(candidates)))
+    queue_ws.append_rows(
+        [[t, "Pending"] for t in chosen],
         value_input_option="USER_ENTERED",
     )
-    print(f"  Added {len(chosen)} new stars to Queue (A{next_row}:B{end_row}).")
+    print(f"  Added {len(chosen)} new stars to Queue.")
     return len(chosen)
 
 
@@ -715,7 +543,7 @@ def run_cycle():
             pending_rows.append((row_idx, target))
 
     if not pending_rows:
-        added = auto_refill_queue(queue_ws, existing_targets, rows=rows, count=AUTO_REFILL_COUNT)
+        added = auto_refill_queue(queue_ws, existing_targets, count=AUTO_REFILL_COUNT)
         if added == 0:
             return
         rows = queue_ws.get_all_values()
@@ -765,8 +593,6 @@ def run_cycle():
                 )
             else:
                 print(f"  -> {res['verdict']}")
-                if res.get("plot_path"):
-                    print(f"  [Plot] Saved uncataloged periodic plot: {res['plot_path']}")
 
         except Exception as e:
             print(f"  [Error] {target}: {e}")
