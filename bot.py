@@ -21,8 +21,14 @@ MAX_STARS_PER_CYCLE = 10
 AUTO_REFILL_COUNT = 10
 MIN_TMAG = 6.5  # Skip super-bright stars (<6.5 mag) that saturate TESS pixels & cause bleed trails
 
-VIZIER_TAP = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
-SIMBAD_TAP = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+VIZIER_MIRRORS = [
+    "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync",
+    "https://vizier.cfa.harvard.edu/viz-bin/tap/sync",
+]
+SIMBAD_MIRRORS = [
+    "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
+    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+]
 
 os.makedirs(PLOT_DIR, exist_ok=True)
 
@@ -142,21 +148,28 @@ def check_sky_glare(lc_coll, lc_clean, t_dip):
     return " | ".join(warnings) if warnings else "Clean Sky"
 
 
-def _tap_query(endpoint, adql, timeout=12):
-    r = requests.get(
-        endpoint,
-        params={"request": "doQuery", "lang": "adql", "format": "json", "query": adql},
-        timeout=timeout,
-    )
-    r.raise_for_status()
-    js = r.json()
-    cols = [m["name"] for m in js.get("metadata", [])]
-    return [dict(zip(cols, row)) for row in js.get("data", [])]
+def _tap_query(endpoints, adql, timeout=20):
+    last_err = None
+    for endpoint in endpoints:
+        try:
+            r = requests.get(
+                endpoint,
+                params={"request": "doQuery", "lang": "adql", "format": "json", "query": adql},
+                timeout=timeout,
+            )
+            r.raise_for_status()
+            js = r.json()
+            cols = [m["name"] for m in js.get("metadata", [])]
+            return [dict(zip(cols, row)) for row in js.get("data", [])]
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 
 def lookup_star_catalogs(target_name, ra=None, dec=None):
-    """Query NASA TOI, TESS EBs (2022 & 2025), ASAS-SN, Gaia DR3, LIVE VSX, and SIMBAD."""
+    """Query NASA TOI, LIVE VSX, TESS EBs, ASAS-SN, Gaia DR3, and SIMBAD with mirror failover."""
     notes = []
+    errors = 0
     upper = target_name.upper().strip()
     tic_num = upper.replace("TIC", "").strip() if upper.startswith("TIC") else None
 
@@ -177,7 +190,7 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
                 f"?query=select+toi,tfopwg_disp,pl_orbper+from+toi+where+tid={tic_num}&format=json"
             )
-            r = requests.get(url, timeout=12)
+            r = requests.get(url, timeout=15)
             if r.status_code == 200 and r.json():
                 d = r.json()[0]
                 disp = d.get("tfopwg_disp", "?")
@@ -185,6 +198,7 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 per_str = f", P={float(per):.2f}d" if per else ""
                 notes.append(f"TOI-{d.get('toi')} ({disp}{per_str})")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup TOI err] {e}")
 
     # 2. LIVE AAVSO VSX API (15 arcsec = 0.0042 deg)
@@ -199,7 +213,7 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                     "radius": "0.0042",
                     "format": "json",
                 },
-                timeout=12,
+                timeout=15,
             )
             if r.status_code == 200:
                 objs = r.json().get("VSXObjects", {}).get("VSXObject", [])
@@ -215,13 +229,14 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                     per_str = f", P={float(p_val):.2f}d" if p_val else ""
                     notes.append(f"VSX: {best.get('Name')} [{best.get('VariabilityType', '?')}{per_str}, {sep:.1f}\"]")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup VSX err] {e}")
 
     if coord is not None:
         # 3. TESS EB Catalog (Prsa+ 2022)
         try:
             rows = _tap_query(
-                VIZIER_TAP,
+                VIZIER_MIRRORS,
                 f"SELECT TOP 1 * FROM \"J/ApJS/258/16/tess-ebs\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
             )
             if rows:
@@ -230,23 +245,25 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 per_str = f" (P={float(per_val):.2f}d)" if per_val is not None else ""
                 notes.append(f"TESS EB{per_str}")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup TESS-EB err] {e}")
 
         # 4. TESS Ten Thousand EB Catalog (Kostov+ 2025)
         try:
             rows = _tap_query(
-                VIZIER_TAP,
+                VIZIER_MIRRORS,
                 f"SELECT TOP 1 * FROM \"J/ApJS/279/50/table2\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
             )
             if rows:
                 notes.append("TESS-10k EB")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup TESS-10k err] {e}")
 
         # 5. ASAS-SN Variable Stars (II/366/catalog)
         try:
             rows = _tap_query(
-                VIZIER_TAP,
+                VIZIER_MIRRORS,
                 f"SELECT TOP 3 * FROM \"II/366/catalog\" WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
             )
             if rows:
@@ -257,12 +274,13 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 per_str = f", P={float(p_val):.2f}d" if p_val is not None else ""
                 notes.append(f"ASAS-SN: {a_id} [{a_type}{per_str}]")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup ASAS-SN err] {e}")
 
         # 6. Gaia DR3 Eclipsing Binaries (I/358/veb) & Variables (I/358/vclassre)
         try:
             rows = _tap_query(
-                VIZIER_TAP,
+                VIZIER_MIRRORS,
                 f"SELECT TOP 1 * FROM \"I/358/veb\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
             )
             if rows:
@@ -271,18 +289,19 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 notes.append(f"Gaia DR3 EB{per_str}")
             else:
                 rows2 = _tap_query(
-                    VIZIER_TAP,
+                    VIZIER_MIRRORS,
                     f"SELECT TOP 1 * FROM \"I/358/vclassre\" WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0015))",
                 )
                 if rows2:
                     notes.append(f"Gaia DR3 Var [{rows2[0].get('Class', '?')}]")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup Gaia err] {e}")
 
-        # 7. SIMBAD (direct TAP cone search)
+        # 7. SIMBAD (mirror failover)
         try:
             rows = _tap_query(
-                SIMBAD_TAP,
+                SIMBAD_MIRRORS,
                 f"SELECT TOP 5 main_id, otype, ra, dec FROM basic WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, 0.0028))",
             )
             if rows:
@@ -294,9 +313,16 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
                 if otype and otype not in ("--", "nan", "*"):
                     notes.append(f"SIMBAD: {best.get('main_id')} [{otype}]")
         except Exception as e:
+            errors += 1
             print(f"    [Lookup SIMBAD err] {e}")
 
-    return " | ".join(notes) if notes else "UNCATALOGED / UNKNOWN!"
+    if notes:
+        if errors >= 4:
+            notes.append("(Some catalogs offline)")
+        return " | ".join(notes)
+    if errors >= 4:
+        return "CATALOG API OFFLINE (Check Later)"
+    return "UNCATALOGED / UNKNOWN!"
 
 
 def analyze_star(target_name):
