@@ -19,7 +19,7 @@ CREDS_FILE = "service_account.json"
 PLOT_DIR = "anomaly_plots"
 MAX_STARS_PER_CYCLE = 10
 AUTO_REFILL_COUNT = 10
-MIN_TMAG = 6.5  # Skip super-bright stars (<6.5 mag) that saturate TESS pixels & cause bleed trails
+MIN_TMAG = 6.5
 
 VIZIER_MIRRORS = [
     "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync",
@@ -57,8 +57,6 @@ def fetch_lightcurve(target_name):
         return None, None, None, None, "Download Failed"
 
     first_lc = lc_coll[0]
-
-    # Block stars bright enough to saturate TESS's CCD sensor
     tmag = first_lc.meta.get("TESSMAG") or first_lc.meta.get("KEPMAG")
     try:
         if tmag is not None and float(tmag) < MIN_TMAG:
@@ -183,7 +181,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
 
     print(f"    [Lookup] {target_name} @ ra={ra}, dec={dec}")
 
-    # 1. NASA Exoplanet Archive (TOIs / Confirmed Planets)
     if tic_num and tic_num.isdigit():
         try:
             url = (
@@ -201,7 +198,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup TOI err] {e}")
 
-    # 2. LIVE AAVSO VSX API (15 arcsec = 0.0042 deg)
     if coord is not None:
         try:
             r = requests.get(
@@ -232,8 +228,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup VSX err] {e}")
 
-    if coord is not None:
-        # 3. TESS EB Catalog (Prsa+ 2022)
         try:
             rows = _tap_query(
                 VIZIER_MIRRORS,
@@ -248,7 +242,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup TESS-EB err] {e}")
 
-        # 4. TESS Ten Thousand EB Catalog (Kostov+ 2025)
         try:
             rows = _tap_query(
                 VIZIER_MIRRORS,
@@ -260,7 +253,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup TESS-10k err] {e}")
 
-        # 5. ASAS-SN Variable Stars (II/366/catalog)
         try:
             rows = _tap_query(
                 VIZIER_MIRRORS,
@@ -277,7 +269,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup ASAS-SN err] {e}")
 
-        # 6. Gaia DR3 Eclipsing Binaries (I/358/veb) & Variables (I/358/vclassre)
         try:
             rows = _tap_query(
                 VIZIER_MIRRORS,
@@ -298,7 +289,6 @@ def lookup_star_catalogs(target_name, ra=None, dec=None):
             errors += 1
             print(f"    [Lookup Gaia err] {e}")
 
-        # 7. SIMBAD (mirror failover)
         try:
             rows = _tap_query(
                 SIMBAD_MIRRORS,
@@ -382,36 +372,33 @@ def analyze_star(target_name):
             "rem_sigma": round(min_sigma, 2),
         }
 
-    # --- Pass 1A: Search on a local ±45d window around deepest dip (immune to multi-year drift!) ---
+    # --- Validate periodicity on the local ±45d cluster around the deepest dip (zero multi-year drift!) ---
     t_dip = float(flat_lc.time.value[np.argmin(flux)])
     local_mask = np.abs(flat_lc.time.value - t_dip) <= 45.0
     local_lc = flat_lc[local_mask] if np.sum(local_mask) >= 500 else flat_lc
+    loc_flux = local_lc.flux.value
 
     loc_base = float(np.nanmax(local_lc.time.value) - np.nanmin(local_lc.time.value))
     max_p = min(25.0, max(1.5, loc_base * 0.8))
-    bls_loc = local_lc.to_periodogram(method="bls", period=np.linspace(0.6, max_p, 2500), duration=[0.05, 0.1, 0.2, 0.4])
+    bls_loc = local_lc.to_periodogram(method="bls", period=np.linspace(0.6, max_p, 3000), duration=[0.05, 0.1, 0.2, 0.4])
     coarse_p = float(bls_loc.period_at_max_power.value)
 
-    # --- Pass 1B: Fine-tune period across ALL years & check P/2, P/3 harmonics ---
-    best_bls = None
-    best_power = -1.0
-    for cand in (coarse_p, coarse_p / 2.0, coarse_p / 3.0):
+    # Check P, P/2, and P/3 finely on local_lc so harmonics never slip through
+    best_bls = bls_loc
+    best_power = float(bls_loc.max_power.value)
+    for cand in (coarse_p / 2.0, coarse_p / 3.0):
         if cand < 0.55:
             continue
         try:
             p_lo = max(0.5, cand * 0.96)
-            p_hi = min(26.0, max(p_lo + 0.05, cand * 1.04))
+            p_hi = min(25.0, max(p_lo + 0.05, cand * 1.04))
             durs = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
-            bls_fine = flat_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 800), duration=durs)
-            pwr = float(bls_fine.max_power.value)
-            if pwr > best_power:
-                best_power = pwr
-                best_bls = bls_fine
+            bls_h = local_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 600), duration=durs)
+            if float(bls_h.max_power.value) > best_power:
+                best_power = float(bls_h.max_power.value)
+                best_bls = bls_h
         except Exception:
             pass
-
-    if best_bls is None:
-        best_bls = bls_loc
 
     best_period = float(best_bls.period_at_max_power.value)
     best_dur = float(best_bls.duration_at_max_power.value)
@@ -426,10 +413,10 @@ def analyze_star(target_name):
     max_ll = np.max(ll) if len(ll) > 0 else 0.0
     active_transits = int(np.sum(ll > 0.25 * max_ll)) if max_ll > 0 else 0
 
-    mask = flat_lc.create_transit_mask(
-        period=best_period, transit_time=best_t0, duration=best_dur * 1.8
-    )
-    rem_flux = flux[~mask]
+    # Widen mask to cover wide binary bowls when >=3 transits exist
+    mask_w = max(best_dur * 2.2, best_period * 0.14) if active_transits >= 3 else best_dur * 1.8
+    mask = local_lc.create_transit_mask(period=best_period, transit_time=best_t0, duration=mask_w)
+    rem_flux = loc_flux[~mask]
     if len(rem_flux) > 100:
         rem_med = np.median(rem_flux)
         rem_mad = np.median(np.abs(rem_flux - rem_med)) + 1e-9
@@ -441,14 +428,13 @@ def analyze_star(target_name):
         base_verdict = "Periodic (Planet/Binary)"
         is_anomaly = False
     elif active_transits >= 2 and len(rem_flux) > 200:
-        # --- Pass 2: Fine search for secondary eclipses at the exact refined period ---
         is_secondary_eb = False
         try:
-            rem_lc = flat_lc[~mask]
-            p_lo = max(0.5, best_period * 0.985)
-            p_hi = min(26.0, max(p_lo + 0.02, best_period * 1.015))
+            rem_lc = local_lc[~mask]
+            p_lo = max(0.5, best_period * 0.96)
+            p_hi = min(26.0, max(p_lo + 0.02, best_period * 1.04))
             durs2 = [d for d in (0.05, 0.1, 0.2, 0.4) if d < p_lo * 0.8] or [p_lo * 0.3]
-            bls2 = rem_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 500), duration=durs2)
+            bls2 = rem_lc.to_periodogram(method="bls", period=np.linspace(p_lo, p_hi, 400), duration=durs2)
 
             sec_p = float(bls2.period_at_max_power.value)
             sec_dur = float(bls2.duration_at_max_power.value)
@@ -462,12 +448,15 @@ def analyze_star(target_name):
             max_ll2 = np.max(ll2) if len(ll2) > 0 else 0.0
             sec_transits = int(np.sum(ll2 > 0.25 * max_ll2)) if max_ll2 > 0 else 0
 
-            mask2 = flat_lc.create_transit_mask(period=sec_p, transit_time=sec_t0, duration=sec_dur * 1.8)
-            rem_flux2 = flux[~(mask | mask2)]
+            mask_w2 = max(sec_dur * 2.2, sec_p * 0.14) if sec_transits >= 3 else sec_dur * 1.8
+            mask2 = local_lc.create_transit_mask(period=sec_p, transit_time=sec_t0, duration=mask_w2)
+            rem_flux2 = loc_flux[~(mask | mask2)]
             if len(rem_flux2) > 100:
                 r2_med = np.median(rem_flux2)
                 r2_mad = np.median(np.abs(rem_flux2 - r2_med)) + 1e-9
-                rem_sigma2 = float((r2_med - np.min(rem_flux2)) / (1.4826 * r2_mad))
+                # Use 0.1st percentile so 1-2 stray shoulder dots don't falsely fail a clean binary
+                low_tail = float(np.percentile(rem_flux2, 0.1))
+                rem_sigma2 = float((r2_med - low_tail) / (1.4826 * r2_mad))
                 if sec_transits >= 2 and rem_sigma2 < 5.0:
                     is_secondary_eb = True
                     rem_sigma = rem_sigma2
